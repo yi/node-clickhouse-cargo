@@ -166,6 +166,7 @@ function createCargo(tableName?: string, options: TableOptions = {}): Cargo {
 
   let cargo = TABLE_NAME_TO_CARGO[theTableName];
   if (cargo) {
+    if (options.dedupeKey !== undefined) assert.strictEqual(options.dedupeKey, cargo.dedupeKey, "conflicting dedupeKey for shared cargo");
     if (options.columns) assert.deepStrictEqual(options.columns, cargo.columns, "conflicting columns for shared cargo");
     if (options.legacyColumns) assert.deepStrictEqual(options.legacyColumns, cargo.legacyColumns, "conflicting legacyColumns for shared cargo");
     debuglog(`[createCargo] reuse cargo@${theTableName}:`, cargo.toString());
@@ -176,6 +177,7 @@ function createCargo(tableName?: string, options: TableOptions = {}): Cargo {
   // because the assert above requires ClickhouseClient which is only created in init().
   cargo = new Cargo(theTableName, {
     ...(CargoOptions as ICargoOptions),
+    dedupeKey: options.dedupeKey,
     columns: options.columns,
     legacyColumns: options.legacyColumns
   }, ClickhouseClient);

@@ -127,6 +127,8 @@ cargo.push(new Date(), 2, "def");
 
 Both calls above enqueue named objects locally. Use `pushRow` on its own when callers already supply names. Set `columns` on the first creation of the shared cargo to map current positional arguments. Without it, positional `push` continues to write legacy arrays. Use `legacyColumns` for the original order of queued arrays when the table layout changes.
 
+Set `dedupeKey` on the first `createCargo` call to keep only the last complete named row per key in the current worker's in-memory batch. Both `pushRow` and positional `push` with `columns` use this option. Missing, null and non-scalar keys keep their rows. String and numeric keys remain distinct after normal value conversion (e.g. bigint becomes a string). The original input count still drives the flush threshold. Later flushes can append the same key to the same file.
+
 Named files use a separate `cargo-v2_` prefix and rotate from `.jsonl` to `.pending.jsonl`. The new worker also drains old active files and `.uncommitted` rotations. Finish upgrading workers before changing the table layout so an old leader cannot replay arrays against the new layout. Each format is uploaded separately, oldest rotations first. Added columns can use server defaults. Renamed keys and incompatible value types require migration.
 
 Monitor `*.rejected` and stderr. A malformed line or confirmed server input error isolates the entire original file. Healthy sibling files continue. Repair the rejected file outside the queue and atomically move it back under its original pending filename to replay it. Network and missing-table errors leave files pending. Delivery is at least once: when ClickHouse accepted some blocks before a failure, replay can duplicate them.
@@ -257,3 +259,13 @@ cargo.push("9007199254740994", "另一条记录");
 新版自动处理旧活动文件和 `.uncommitted`，新格式使用独立前缀 `cargo-v2_`，活动文件以 `.jsonl` 结尾，轮转后以 `.pending.jsonl` 结尾。滚动升级时，先完成所有 worker 升级，再调整表结构，防止旧 leader 按旧逻辑提交数组。新行省略的列使用 ClickHouse 默认值；改列名或不兼容的类型需要显式迁移。
 
 请监控 `*.rejected` 文件和标准错误日志。遇到本地坏行或能识别的服务端行解析错误，程序保留整个问题文件，继续上传其他有效文件。修复时先在队列外处理，确认哪些记录需要补写，再将文件原子移回原待提交文件名。目标表暂时不存在、网络中断等情况保留原文件继续重试。提交采用至少一次语义，若服务端已写入部分数据，重试或人工回放可能产生重复。
+
+### 可选的入队去重
+
+```js
+const cargo = clickhouseCargo.createCargo("tgb.user_buffer", { dedupeKey: "id" });
+cargo.pushRow({ id: 0, name: "旧名字" });
+cargo.pushRow({ id: 0, name: "新名字" }); // 同一次落盘只写第二条完整记录
+```
+
+首次创建 Cargo 时设置 `dedupeKey` 即可开启。配置了 `columns` 的位置参数 `push` 也会去重。按原始输入行数或时间触发落盘。缺少键、键为 `null` 或非标量的记录逐条保留。使用标准化后的键值匹配：数字 `1` 与字符串 `"1"` 分开处理，BigInt 先转成字符串。每次成功落盘后开启新窗口，同一文件的多次追加、不同 worker、磁盘回放之间均允许重复。未设置该选项时保留所有记录。

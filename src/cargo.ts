@@ -117,6 +117,8 @@ type RowFormat = "JSONCompactEachRow" | "JSONEachRow";
 const NAMED_PENDING = ".pending.jsonl";
 
 export interface TableOptions {
+  /** Keep the last named row per key in each in-memory flush batch. */
+  dedupeKey?: string;
   /** Names for current positional push() calls, in producer order. */
   columns?: readonly string[];
   /** Original column order of legacy files, if known. */
@@ -135,6 +137,48 @@ function normalizeValue(value: unknown): unknown {
   if (typeof value === "boolean") return Number(value);
   if (typeof value === "bigint") return value.toString();
   return value;
+}
+
+type RowKey = string | number | symbol;
+
+/** One flush window. count tracks accepted inputs, even when keys repeat. */
+class RowBatch {
+  count = 0;
+  private lines: string[] = [];
+  private byKey?: Map<RowKey, string>;
+
+  constructor(dedupe: boolean) {
+    if (dedupe) this.byKey = new Map();
+  }
+
+  add(line: string, key?: string | number): void {
+    if (this.byKey) {
+      const rowKey = key ?? Symbol();
+      this.byKey.delete(rowKey);
+      this.byKey.set(rowKey, line);
+    } else {
+      this.lines.push(line);
+    }
+    this.count++;
+  }
+
+  toJSONL(): string {
+    const lines = this.byKey ? Array.from(this.byKey.values()) : this.lines;
+    return lines.join("\n") + "\n";
+  }
+
+  /** Restore a failed batch, applying rows accepted during I/O last. */
+  appendNewer(newer: RowBatch): void {
+    if (this.byKey && newer.byKey) {
+      for (const [key, line] of newer.byKey) {
+        this.byKey.delete(key);
+        this.byKey.set(key, line);
+      }
+    } else {
+      this.lines = this.lines.concat(newer.lines);
+    }
+    this.count += newer.count;
+  }
 }
 
 class InvalidCargoRow extends Error {}
@@ -207,8 +251,9 @@ export class Cargo {
   readonly legacyColumns?: readonly string[];
   private readonly legacyInsertColumns?: [string, ...string[]];
   readonly pathToNamedFile: string;
-  private namedRows: string[] = [];
-  private cachedRows: string[] = [];
+  readonly dedupeKey?: string;
+  private namedRows: RowBatch;
+  private cachedRows = new RowBatch(false);
   /** Timestamp of the last flush, used together with maxTime. */
   private lastFlushAt: number = Date.now();
   /** Timestamp of the last successful commit round, used together with commitInterval. */
@@ -243,6 +288,10 @@ export class Cargo {
     this.pathToCargoFolder = options.pathToCargoFolder;
     this.pathToCargoFile = path.join(this.pathToCargoFolder, FILENAME_PREFIX + this.tableName);
 
+    assert(options.dedupeKey === undefined || (typeof options.dedupeKey === "string" && options.dedupeKey.length > 0),
+      "dedupeKey must be a non-empty column name");
+    this.dedupeKey = options.dedupeKey;
+    this.namedRows = new RowBatch(this.dedupeKey !== undefined);
     this.columns = copyColumns(options.columns);
     this.legacyColumns = copyColumns(options.legacyColumns);
     if (this.legacyColumns) {
@@ -270,7 +319,7 @@ export class Cargo {
       this.pushRow(Object.fromEntries(this.columns.map((name, i) => [name, args[i]])));
       return;
     }
-    this.cachedRows.push(JSON.stringify(args.map(normalizeValue)));
+    this.cachedRows.add(JSON.stringify(args.map(normalizeValue)));
   }
 
   /** Queue a named JSONEachRow object without contacting ClickHouse. */
@@ -283,28 +332,34 @@ export class Cargo {
       assert(value !== undefined && typeof value !== "function" && typeof value !== "symbol", `invalid value for ${name}`);
       return [name, normalizeValue(value)];
     }));
-    this.namedRows.push(JSON.stringify(normalized));
+    const key: unknown = this.dedupeKey !== undefined && Object.prototype.hasOwnProperty.call(normalized, this.dedupeKey)
+      ? normalized[this.dedupeKey] : undefined;
+    const scalar = typeof key === "string" || (typeof key === "number" && Number.isFinite(key));
+    this.namedRows.add(JSON.stringify(normalized), scalar ? key : undefined);
   }
 
-  private buffers(): [string, string[]][] {
-    return [[this.pathToCargoFile, this.cachedRows], [this.pathToNamedFile, this.namedRows]];
+  private buffers() {
+    return [
+      { slot: "cachedRows", file: this.pathToCargoFile, dedupe: false },
+      { slot: "namedRows", file: this.pathToNamedFile, dedupe: this.dedupeKey !== undefined }
+    ] as const;
   }
 
   async flushToFile(forced?: boolean): Promise<void> {
-    const count = this.cachedRows.length + this.namedRows.length;
+    const count = this.cachedRows.count + this.namedRows.count;
     if (!count || this._isFlushing) return;
     if (!forced && count <= this.maxRows && Date.now() <= this.lastFlushAt + this.maxTime) return;
     this._isFlushing = true;
     try {
-      for (const [file, buffer] of this.buffers()) {
-        if (!buffer.length) continue;
-        const rows = buffer.splice(0);
+      for (const { slot, file, dedupe } of this.buffers()) {
+        const batch = this[slot];
+        if (!batch.count) continue;
+        this[slot] = new RowBatch(dedupe);
         try {
-          await fsAsync.appendFile(file, rows.join("\n") + "\n");
+          await fsAsync.appendFile(file, batch.toJSONL());
         } catch (err) {
-          // Preserve ordering without spreading a potentially large backlog.
-          if (buffer === this.cachedRows) this.cachedRows = rows.concat(buffer);
-          else this.namedRows = rows.concat(buffer);
+          batch.appendNewer(this[slot]);
+          this[slot] = batch;
           debuglog(`[flushToFile] Retained buffered rows for ${file}`, err);
         }
       }
@@ -315,10 +370,11 @@ export class Cargo {
   }
 
   flushSync(): void {
-    for (const [file, rows] of this.buffers()) {
-      if (!rows.length) continue;
-      fs.appendFileSync(file, rows.join("\n") + "\n");
-      rows.length = 0;
+    for (const { slot, file, dedupe } of this.buffers()) {
+      const batch = this[slot];
+      if (!batch.count) continue;
+      fs.appendFileSync(file, batch.toJSONL());
+      this[slot] = new RowBatch(dedupe);
     }
   }
 
