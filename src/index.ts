@@ -18,7 +18,7 @@ import { createClient } from "@clickhouse/client";
 import type { ClickHouseClient, ClickHouseClientConfigOptions } from "@clickhouse/client";
 import debug from "debug";
 import { Cargo, detectBadEscapeSupport } from "./cargo";
-import type { CargoOptions as ICargoOptions } from "./cargo";
+import type { CargoOptions as ICargoOptions, TableOptions } from "./cargo";
 
 /** Identifies this process in log lines ("nocluster" when not running under cluster). */
 const CLUSTER_WORKER_ID = cluster.isPrimary ? "nocluster" : String(cluster.worker!.id);
@@ -157,7 +157,7 @@ function init(config: InitConfig): void {
  * @param tableName The name of ClickHouse table which data is inserted
  * @returns The cargo instance
  */
-function createCargo(tableName?: string): Cargo {
+function createCargo(tableName?: string, options: TableOptions = {}): Cargo {
   debuglog(`[createCargo] tableName:${tableName}`);
   assert(ClickhouseClient, "ClickHouse-Cargo needs to be inited first");
 
@@ -166,13 +166,19 @@ function createCargo(tableName?: string): Cargo {
 
   let cargo = TABLE_NAME_TO_CARGO[theTableName];
   if (cargo) {
+    if (options.columns) assert.deepStrictEqual(options.columns, cargo.columns, "conflicting columns for shared cargo");
+    if (options.legacyColumns) assert.deepStrictEqual(options.legacyColumns, cargo.legacyColumns, "conflicting legacyColumns for shared cargo");
     debuglog(`[createCargo] reuse cargo@${theTableName}:`, cargo.toString());
     return cargo;
   }
 
   // init() is guaranteed to have assigned pathToCargoFolder before reaching here,
   // because the assert above requires ClickhouseClient which is only created in init().
-  cargo = new Cargo(theTableName, CargoOptions as ICargoOptions, ClickhouseClient);
+  cargo = new Cargo(theTableName, {
+    ...(CargoOptions as ICargoOptions),
+    columns: options.columns,
+    legacyColumns: options.legacyColumns
+  }, ClickhouseClient);
   TABLE_NAME_TO_CARGO[theTableName] = cargo;
   debuglog(`[createCargo] cargo@${theTableName}:`, cargo.toString());
   return cargo;

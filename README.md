@@ -114,6 +114,23 @@ Instead of inserting to ClickHouse directly, push rows to the cargo. And the car
 cargo.push(column0, column1, column2, column3...)
 ```
 
+### Named rows and upgrading existing queues
+
+```js
+const cargo = clickhouseCargo.createCargo("default.table_test", {
+  columns: ["time", "step", "pos_id"],
+  legacyColumns: ["time", "step", "pos_id"],
+});
+cargo.pushRow({ step: 1, pos_id: "abc", time: new Date() });
+cargo.push(new Date(), 2, "def");
+```
+
+Both calls above enqueue named objects locally. Use `pushRow` on its own when callers already supply names. Set `columns` on the first creation of the shared cargo to map current positional arguments. Without it, positional `push` continues to write legacy arrays. Use `legacyColumns` for the original order of queued arrays when the table layout changes.
+
+Named files use a separate `cargo-v2_` prefix and rotate from `.jsonl` to `.pending.jsonl`. The new worker also drains old active files and `.uncommitted` rotations. Finish upgrading workers before changing the table layout so an old leader cannot replay arrays against the new layout. Each format is uploaded separately, oldest rotations first. Added columns can use server defaults. Renamed keys and incompatible value types require migration.
+
+Monitor `*.rejected` and stderr. A malformed line or confirmed server input error isolates the entire original file. Healthy sibling files continue. Repair the rejected file outside the queue and atomically move it back under its original pending filename to replay it. Network and missing-table errors leave files pending. Delivery is at least once: when ClickHouse accepted some blocks before a failure, replay can duplicate them.
+
 ---
 
 # 中文文档
@@ -223,3 +240,20 @@ const cargo = clickhouseCargo.createCargo(tableName);
 */
 cargo.push(column0, column1, column2, column3...)
 ```
+
+### JSON 对象行与旧队列升级
+
+```js
+const cargo = clickhouseCargo.createCargo("tgb.user_buffer", {
+  columns: ["id", "name"],       // 示例：当前 push 参数的顺序
+  legacyColumns: ["id", "name"], // 示例：旧数组落盘时的列顺序
+});
+cargo.pushRow({ name: "示例", id: "9007199254740993" });
+cargo.push("9007199254740994", "另一条记录");
+```
+
+上面两种调用均写入带列名的 JSON 对象。只使用 `pushRow` 时可以省略 `columns`。保留原有位置参数调用时，在首次创建该表的 cargo 时配置 `columns`；不配置则该调用继续写旧数组。旧文件按独立的 `legacyColumns` 回放。若同一批旧文件包含多代列顺序，需先按来源区分并分别回放。
+
+新版自动处理旧活动文件和 `.uncommitted`，新格式使用独立前缀 `cargo-v2_`，活动文件以 `.jsonl` 结尾，轮转后以 `.pending.jsonl` 结尾。滚动升级时，先完成所有 worker 升级，再调整表结构，防止旧 leader 按旧逻辑提交数组。新行省略的列使用 ClickHouse 默认值；改列名或不兼容的类型需要显式迁移。
+
+请监控 `*.rejected` 文件和标准错误日志。遇到本地坏行或能识别的服务端行解析错误，程序保留整个问题文件，继续上传其他有效文件。修复时先在队列外处理，确认哪些记录需要补写，再将文件原子移回原待提交文件名。目标表暂时不存在、网络中断等情况保留原文件继续重试。提交采用至少一次语义，若服务端已写入部分数据，重试或人工回放可能产生重复。

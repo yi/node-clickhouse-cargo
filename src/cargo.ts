@@ -11,8 +11,8 @@ import fs from "fs";
 import path from "path";
 import cluster from "cluster";
 import assert from "assert";
-import merge2 from "merge2";
-import split2 from "split2";
+import { Readable } from "node:stream";
+import { createInterface } from "node:readline";
 import type { ClickHouseClient, InsertResult } from "@clickhouse/client";
 import debug from "debug";
 import { isThisLeader } from "./leader_election";
@@ -34,27 +34,14 @@ const DEFAULT_MAX_INSET_PARTS = 100;         // default max number of files comb
 /** Monotonic counter that keeps rotation file names unique within this process. */
 let StaticCountWithinProcess = 0;
 
-/**
- * ClickHouse per-query settings applied to every INSERT issued by Cargo:
- *
- * - `wait_end_of_query` — only read the HTTP response after the INSERT has
- *   fully finished server-side, so failures surface as request errors.
- * - `input_format_allow_errors_num` / `input_format_allow_errors_ratio` —
- *   silently skip rows that fail to parse (at most 10 rows or 1% of the
- *   batch). Skipped rows are lost, use scripts/exam_cargo_files to audit.
- *
- * Additionally, `input_format_json_throw_on_bad_escape_sequence: 0` (tolerate
- * invalid escape sequences inside JSON strings) is appended by
- * {@link buildInsertSettings} — but only when the connected server is v24.4 or
- * newer, because older servers reject the whole INSERT with an
- * "unknown setting" error instead of ignoring the unknown setting.
- */
+// A successful INSERT acknowledges the entire file. Never allow bad rows
+// or unknown object fields to be silently discarded by the server.
 const CLICKHOUSE_SETTINGS_BASE = {
   wait_end_of_query: 1 as const,
-
-  // silently skip rows with parsing errors
-  input_format_allow_errors_num: "10",
-  input_format_allow_errors_ratio: 0.01
+  input_format_allow_errors_num: "0",
+  input_format_allow_errors_ratio: 0,
+  input_format_skip_unknown_fields: 0 as const,
+  input_format_defaults_for_omitted_fields: 1 as const
 };
 
 /**
@@ -126,11 +113,68 @@ export async function detectBadEscapeSupport(client: ClickHouseClient): Promise<
   }
 }
 
-/** Rows are serialized in ClickHouse's JSONCompactEachRow format: one JSON array of column values per line. */
-const CLICKHOUSE_INPUT_FORMAT = 'JSONCompactEachRow';
+type RowFormat = "JSONCompactEachRow" | "JSONEachRow";
+const NAMED_PENDING = ".pending.jsonl";
+
+export interface TableOptions {
+  /** Names for current positional push() calls, in producer order. */
+  columns?: readonly string[];
+  /** Original column order of legacy files, if known. */
+  legacyColumns?: readonly string[];
+}
+
+function copyColumns(columns?: readonly string[]): readonly string[] | undefined {
+  if (columns === undefined) return undefined;
+  assert(Array.isArray(columns) && columns.length && columns.every(c => typeof c === "string" && c.length), "expected non-empty column names");
+  assert(new Set(columns).size === columns.length, "duplicate column names");
+  return Object.freeze([...columns]);
+}
+
+function normalizeValue(value: unknown): unknown {
+  if (value instanceof Date) return Math.round(value.getTime() / 1000);
+  if (typeof value === "boolean") return Number(value);
+  if (typeof value === "bigint") return value.toString();
+  return value;
+}
+
+class InvalidCargoRow extends Error {}
+
+async function* readRows(files: string[], format: RowFormat) {
+  for (const file of files) {
+    const stream = fs.createReadStream(file, { encoding: "utf8" });
+    const lines = createInterface({ input: stream, crlfDelay: Infinity });
+    let number = 0;
+    try {
+      for await (const line of lines) {
+        number++;
+        let row;
+        try {
+          row = JSON.parse(line);
+        } catch {
+          throw new InvalidCargoRow(`Invalid JSON at ${file}:${number}`);
+        }
+        if (row === null || typeof row !== "object" || Array.isArray(row) !== (format === "JSONCompactEachRow")) {
+          throw new InvalidCargoRow(`Expected ${format} at ${file}:${number}`);
+        }
+        yield row;
+      }
+    } finally {
+      lines.close();
+      stream.destroy();
+    }
+  }
+}
+
+// Match server input-parser errors only. Transport errors, missing tables,
+// permission failures and other ambiguous errors must stay retryable.
+function isRowError(error: unknown): boolean {
+  return error instanceof Error && "code" in error &&
+    ["6", "7", "26", "27", "38", "41", "72", "117"].includes(String(error.code)) &&
+    /(?:JSON(?:Compact)?EachRow|While executing \w*InputFormat)/i.test(error.message);
+}
 
 /** Constructor options of a Cargo. */
-export interface CargoOptions {
+export interface CargoOptions extends TableOptions {
   /** Folder holding the cargo cache files. Required. */
   pathToCargoFolder: string;
   /** Max age (ms) of the in-memory buffer before it is flushed to file. Default 1000. */
@@ -159,7 +203,11 @@ export class Cargo {
   public readonly pathToCargoFile: string;
   public readonly clickhouseClient: ClickHouseClient;
 
-  /** In-memory rows, each already serialized as one JSONCompactEachRow line. */
+  readonly columns?: readonly string[];
+  readonly legacyColumns?: readonly string[];
+  private readonly legacyInsertColumns?: [string, ...string[]];
+  readonly pathToNamedFile: string;
+  private namedRows: string[] = [];
   private cachedRows: string[] = [];
   /** Timestamp of the last flush, used together with maxTime. */
   private lastFlushAt: number = Date.now();
@@ -171,6 +219,7 @@ export class Cargo {
   private _isFlushing = false;
   /** Guard against overlapping async rotateFile calls. */
   private _isFileRotating = false;
+  private pendingCommit?: Promise<void>;
 
   /** Compact representation used in debug log lines. */
   toString(): string {
@@ -194,6 +243,14 @@ export class Cargo {
     this.pathToCargoFolder = options.pathToCargoFolder;
     this.pathToCargoFile = path.join(this.pathToCargoFolder, FILENAME_PREFIX + this.tableName);
 
+    this.columns = copyColumns(options.columns);
+    this.legacyColumns = copyColumns(options.legacyColumns);
+    if (this.legacyColumns) {
+      // The JS client interpolates the column list directly into INSERT SQL.
+      const [first, ...rest] = this.legacyColumns.map(name => "`" + name.replace(/[\\`]/g, "\\$&") + "`");
+      this.legacyInsertColumns = [first, ...rest];
+    }
+    this.pathToNamedFile = path.join(this.pathToCargoFolder, "cargo-v2_" + this.tableName + ".jsonl");
     this.clickhouseClient = clickhouseClient;
 
     debuglog(`[new Cargo] @tableName:${this.tableName}, @maxTime:${this.maxTime}, @maxRows:${this.maxRows}, @commitInterval:${this.commitInterval}, @pathToCargoFile:${this.pathToCargoFile}`);
@@ -208,130 +265,124 @@ export class Cargo {
   push(...args: unknown[]): void {
     assert(args.length > 0, "blank row can not be accepted.");
 
-    // ISSUE: No validation on data types or schema matching with ClickHouse table
-    const processedArgs = args.map(item => {
-      if (item instanceof Date) {
-        return Math.round(item.getTime() / 1000);
-      } else if (typeof item === "boolean") {
-        return Number(item);
-      }
-      return item;
-    });
-
-    this.cachedRows.push(JSON.stringify(processedArgs));
+    if (this.columns) {
+      assert(args.length === this.columns.length, "push() value count must match columns");
+      this.pushRow(Object.fromEntries(this.columns.map((name, i) => [name, args[i]])));
+      return;
+    }
+    this.cachedRows.push(JSON.stringify(args.map(normalizeValue)));
   }
 
-  /**
-   * Flush the in-memory cache to the disk file, but only when a threshold is
-   * reached: `forced` is truthy, the buffer exceeds maxRows, or the buffer is
-   * older than maxTime. On write failure the rows are put back at the front of
-   * the cache so they are retried by the next flush. Concurrent calls are
-   * collapsed into a no-op by the _isFlushing guard.
-   */
+  /** Queue a named JSONEachRow object without contacting ClickHouse. */
+  pushRow(row: Record<string, unknown>): void {
+    assert(row && (Object.getPrototypeOf(row) === Object.prototype || Object.getPrototypeOf(row) === null),
+      "pushRow() expects a plain object");
+    const entries = Object.entries(row);
+    assert(entries.length, "blank row can not be accepted");
+    const normalized = Object.fromEntries(entries.map(([name, value]) => {
+      assert(value !== undefined && typeof value !== "function" && typeof value !== "symbol", `invalid value for ${name}`);
+      return [name, normalizeValue(value)];
+    }));
+    this.namedRows.push(JSON.stringify(normalized));
+  }
+
+  private buffers(): [string, string[]][] {
+    return [[this.pathToCargoFile, this.cachedRows], [this.pathToNamedFile, this.namedRows]];
+  }
+
   async flushToFile(forced?: boolean): Promise<void> {
-    if (this._isFlushing) {
-      return;
-    }
-
-    if (!this.cachedRows.length) {
-      this.lastFlushAt = Date.now();
-      return;
-    }
-
-    if (!(forced || (this.cachedRows.length > this.maxRows) || (Date.now() > this.lastFlushAt + this.maxTime))) {
-      debuglog(`${this} [flushToFile] SKIP threshold not reach`);
-      return;
-    }
-
+    const count = this.cachedRows.length + this.namedRows.length;
+    if (!count || this._isFlushing) return;
+    if (!forced && count <= this.maxRows && Date.now() <= this.lastFlushAt + this.maxTime) return;
     this._isFlushing = true;
-    const rowsToFlush = this.cachedRows;
-    this.cachedRows = [];
-
-    debuglog(`${this} [flushToFile] -> ${rowsToFlush.length} rows`);
-
     try {
-      await fsAsync.appendFile(this.pathToCargoFile, rowsToFlush.join("\n") + "\n");
-      debuglog(`${this} [flushToFile] SUCCESS ${rowsToFlush.length} rows`);
-    } catch (err) {
-      debuglog(`${this} [flushToFile] ${rowsToFlush.length} rows FAILED error:`, err);
-      this.cachedRows = rowsToFlush.concat(this.cachedRows); // unshift data back
+      for (const [file, buffer] of this.buffers()) {
+        if (!buffer.length) continue;
+        const rows = buffer.splice(0);
+        try {
+          await fsAsync.appendFile(file, rows.join("\n") + "\n");
+        } catch (err) {
+          // Preserve ordering without spreading a potentially large backlog.
+          if (buffer === this.cachedRows) this.cachedRows = rows.concat(buffer);
+          else this.namedRows = rows.concat(buffer);
+          debuglog(`[flushToFile] Retained buffered rows for ${file}`, err);
+        }
+      }
+      this.lastFlushAt = Date.now();
+    } finally {
+      this._isFlushing = false;
     }
-
-    this.lastFlushAt = Date.now();
-    this._isFlushing = false;
   }
 
-  /**
-   * Synchronously dump the in-memory cache to the disk file.
-   * Used on process crash / SIGINT when there is no time for async I/O —
-   * blocking here is acceptable because the process is about to die.
-   */
   flushSync(): void {
-    if (!this.cachedRows.length) {
-      debuglog(`${this} [flushSync] nothing to flush`);
-      return;
+    for (const [file, rows] of this.buffers()) {
+      if (!rows.length) continue;
+      fs.appendFileSync(file, rows.join("\n") + "\n");
+      rows.length = 0;
     }
-
-    const rowsToFlush = this.cachedRows;
-    this.cachedRows = [];
-
-    debuglog(`${this} [flushSync] ${rowsToFlush.length} rows`);
-    fs.appendFileSync(this.pathToCargoFile, rowsToFlush.join("\n") + "\n");
   }
 
-  /**
-   * Upload a single cargo file to ClickHouse as-is: the raw file bytes are
-   * streamed into one INSERT (the file must contain one JSON row per line).
-   */
+  private formatOf(file: string): RowFormat {
+    return path.basename(file) === path.basename(this.pathToNamedFile) || file.endsWith(NAMED_PENDING) ? "JSONEachRow" : "JSONCompactEachRow";
+  }
+
+  private async insertFiles(files: string[], format: RowFormat): Promise<InsertResult> {
+    const supported = await detectBadEscapeSupport(this.clickhouseClient);
+    const values = Readable.from(readRows(files, format));
+    try {
+      return await this.clickhouseClient.insert({
+        table: this.tableName,
+        columns: format === "JSONCompactEachRow" ? this.legacyInsertColumns : undefined,
+        format,
+        values,
+        clickhouse_settings: buildInsertSettings(supported)
+      });
+    } finally {
+      values.destroy();
+    }
+  }
+
   async uploadCargoFile(filepath: string): Promise<InsertResult> {
-    debuglog(`[uploadCargoFile ${this.tableName}] filepath:`, filepath);
-    const supportsBadEscape = await detectBadEscapeSupport(this.clickhouseClient);
-    return await this.clickhouseClient.insert({
-      table: this.tableName,
-      format: CLICKHOUSE_INPUT_FORMAT,
-      values: fs.createReadStream(filepath),
-      clickhouse_settings: buildInsertSettings(supportsBadEscape)
-    });
+    return this.insertFiles([filepath], this.formatOf(filepath));
   }
 
-  /**
-   * Upload multiple rotated files to ClickHouse in a single INSERT.
-   * Every file is split into parsed JSON lines and all lines are merged into
-   * one object stream, which avoids loading whole files into memory. Local
-   * files are unlinked only after the INSERT succeeded, so a failed upload
-   * leaves them on disk for the next retry round.
-   */
-  async uploadLocalUncommitsToClickhouse(filenamList: string[]): Promise<void> {
-    debuglog(`[uploadLocalUncommitsToClickhouse] filenamList ${filenamList.length} :`, filenamList);
+  private async quarantine(file: string, reason: unknown): Promise<void> {
+    await fsAsync.rename(file, file + ".rejected");
+    console.error(`[clickhouse-cargo] Preserved ${file}.rejected for repair:`, reason);
+  }
 
-    if (!Array.isArray(filenamList) || !filenamList.length) {
+  private async commitBatch(files: string[], format: RowFormat): Promise<void> {
+    try {
+      await this.insertFiles(files, format);
+    } catch (error) {
+      if (!isRowError(error)) throw error;
+      if (files.length === 1) {
+        await this.quarantine(files[0], error);
+        return;
+      }
+      const middle = Math.floor(files.length / 2);
+      await this.commitBatch(files.slice(0, middle), format);
+      await this.commitBatch(files.slice(middle), format);
       return;
     }
+    for (const file of files) await fsAsync.unlink(file);
+  }
 
-    const listOfFileStreams = filenamList.map(filepath =>
-      fs.createReadStream(filepath, { encoding: 'utf8' }).pipe(split2(JSON.parse))
-    );
-
-    // equivalent to merge2(...listOfFileStreams, { objectMode: true }),
-    // written this way to satisfy the @types/merge2 signatures for arbitrary stream count
-    const combinedStream = merge2({ objectMode: true });
-    for (const fileStream of listOfFileStreams) {
-      combinedStream.add(fileStream);
-    }
-    debuglog(`[uploadLocalUncommitsToClickhouse] combinedStream  ${listOfFileStreams.length}`);
-
-    const supportsBadEscape = await detectBadEscapeSupport(this.clickhouseClient);
-    await this.clickhouseClient.insert({
-      table: this.tableName,
-      format: CLICKHOUSE_INPUT_FORMAT,
-      values: combinedStream,
-      clickhouse_settings: buildInsertSettings(supportsBadEscape)
-    });
-
-    // Remove successfully committed local files
-    for (const filepath of filenamList) {
-      debuglog("[uploadLocalUncommitsToClickhouse] clean local commit:", path.basename(filepath));
-      await fsAsync.unlink(filepath);
+  async uploadLocalUncommitsToClickhouse(files: string[]): Promise<void> {
+    for (const format of ["JSONCompactEachRow", "JSONEachRow"] as const) {
+      const ready: string[] = [];
+      for (const file of files.filter(f => this.formatOf(f) === format)) {
+        // Validate before starting the HTTP request: a malformed local row
+        // must never turn into a partial upload or an unhandled stream error.
+        try {
+          for await (const _row of readRows([file], format)) { /* validate each line */ }
+          ready.push(file);
+        } catch (error) {
+          if (!(error instanceof InvalidCargoRow)) throw error;
+          await this.quarantine(file, error);
+        }
+      }
+      if (ready.length) await this.commitBatch(ready, format);
     }
   }
 
@@ -387,28 +438,19 @@ export class Cargo {
     this._isFileRotating = true;
 
     try {
-      const stats = await fsAsync.stat(this.pathToCargoFile);
-
-      if (!stats || stats.size === 0) {
-        debuglog("[rotateFile] SKIP empty file.");
-        return false;
+      let rotated = false;
+      for (const [file, suffix] of [[this.pathToCargoFile, EXTNAME_UNCOMMITTED], [this.pathToNamedFile, NAMED_PENDING]]) {
+        try {
+          if (!(await fsAsync.stat(file)).size) continue;
+          const stem = suffix === NAMED_PENDING ? file.slice(0, -".jsonl".length) : file;
+          const id = `${Date.now().toString(36)}_${++StaticCountWithinProcess}.${CLUSTER_WORKER_ID}`;
+          await fsAsync.rename(file, `${stem}.${id}${suffix}`);
+          rotated = true;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
       }
-
-      const pathToRenameFile = path.join(
-        this.pathToCargoFolder,
-        `${FILENAME_PREFIX}${this.tableName}.${Date.now().toString(36)}_${++StaticCountWithinProcess}.${CLUSTER_WORKER_ID}${EXTNAME_UNCOMMITTED}`
-      );
-
-      debuglog(`[rotateFile] rotate to ${pathToRenameFile}`);
-      await fsAsync.rename(this.pathToCargoFile, pathToRenameFile);
-
-      return true;
-
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-        debuglog("[rotateFile] ABORT fail to stats file. error:", err);
-      }
-      return false;
+      return rotated;
     } finally {
       this._isFileRotating = false;
     }
@@ -416,49 +458,49 @@ export class Cargo {
 
   /**
    * Commit local rotated files to the remote ClickHouse DB: scan the cargo
-   * folder for this table's `*.uncommitted` rotations, sort them from newest
-   * to oldest, cap the list at maxInsetParts, and upload them in one batch.
-   * Older rotations beyond the cap are picked up by the next round.
+   * folder for both formats, select the oldest rotations up to maxInsetParts,
+   * and submit each format separately.
    */
-  async commitToClickhouseDB(): Promise<void> {
-    let filenamList: string[];
+  commitToClickhouseDB(): Promise<void> {
+    if (!this.pendingCommit) {
+      this.pendingCommit = this.commitRotations().finally(() => { this.pendingCommit = undefined; });
+    }
+    return this.pendingCommit;
+  }
+
+  private async commitRotations(): Promise<void> {
+    let filenames: string[];
     try {
-      filenamList = await fsAsync.readdir(this.pathToCargoFolder);
+      filenames = await fsAsync.readdir(this.pathToCargoFolder);
     } catch (err) {
       debuglog("[commitToClickhouseDB > ls] FAILED error:", err);
       return;
     }
 
-    if (!Array.isArray(filenamList) || !filenamList.length) {
+    if (!Array.isArray(filenames) || !filenames.length) {
       return;
     }
 
-    const rotationPrefix = FILENAME_PREFIX + this.tableName + '.';
-    filenamList = filenamList.filter(item =>
-      item.startsWith(rotationPrefix) && item.endsWith(EXTNAME_UNCOMMITTED)
-    );
-
-    if (!filenamList.length) {
-      return;
+    const legacyPrefix = FILENAME_PREFIX + this.tableName + ".";
+    const namedPrefix = "cargo-v2_" + this.tableName + ".";
+    function rotationId(name: string): string {
+      if (name.startsWith(legacyPrefix) && name.endsWith(EXTNAME_UNCOMMITTED))
+        return name.slice(legacyPrefix.length, -EXTNAME_UNCOMMITTED.length);
+      if (name.startsWith(namedPrefix) && name.endsWith(NAMED_PENDING))
+        return name.slice(namedPrefix.length, -NAMED_PENDING.length);
+      return "";
     }
+    filenames = filenames.filter(name => /^[a-z0-9]+_[^.]+\.[^.]+$/i.test(rotationId(name)));
+    // Drain the oldest files first, even when new rotations keep arriving.
+    filenames.sort((a, b) => parseInt(rotationId(a), 36) - parseInt(rotationId(b), 36));
 
-    debuglog(`[commitToClickhouseDB] filenamList(${filenamList.length})`);
-
-    // Sort filenamList from new to old
-    const splitMark = `${FILENAME_PREFIX}${this.tableName}.`;
-    filenamList.sort((a, b) => {
-      const tsA = parseInt((a.split(splitMark)[1] || "0"), 36);
-      const tsB = parseInt((b.split(splitMark)[1] || "0"), 36);
-      return tsB - tsA;
-    });
-
-    // Truncate filenamList if too long
-    filenamList = filenamList.slice(0, this.maxInsetParts);
+    // Truncate filenames if too long
+    filenames = filenames.slice(0, this.maxInsetParts);
 
     // Add full file paths
-    filenamList = filenamList.map(item => path.join(this.pathToCargoFolder, item));
+    filenames = filenames.map(item => path.join(this.pathToCargoFolder, item));
 
     // Submit each local uncommit
-    await this.uploadLocalUncommitsToClickhouse(filenamList);
+    await this.uploadLocalUncommitsToClickhouse(filenames);
   }
 }
