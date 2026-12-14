@@ -28,7 +28,7 @@ const debuglog = debug(`chcargo:index@${CLUSTER_WORKER_ID}`);
 const REG_INVALID_SQL_TABLE_NAME_CHAR = /[^\w\d\.\-_]/i;
 
 // KV map: tableName -> cargo instance
-const TABLE_NAME_TO_CARGO: Record<string, Cargo> = {};
+const TABLE_NAME_TO_CARGO: Record<string, Cargo> = Object.create(null);
 
 // Global configuration options shared by all cargos, filled in by init()
 const CargoOptions: Partial<ICargoOptions> = {};
@@ -61,6 +61,7 @@ export interface InitConfig extends Omit<ClickHouseClientConfigOptions, "url"> {
  * @param config Configuration object
  */
 function init(config: InitConfig): void {
+  assert(!ClickhouseClient, "Already initialized");
   assert(config, "missing config");
   assert(config.url, "missing url in config");
 
@@ -82,14 +83,6 @@ function init(config: InitConfig): void {
     keep_alive: config.keep_alive,
     set_basic_auth_header: config.set_basic_auth_header
   };
-
-  ClickhouseClient = createClient(clickhouseClientOption);
-
-  // Warm up the server-version probe in the background: the result decides
-  // whether INSERTs may carry the bad-escape tolerance setting (v24.4+).
-  // detectBadEscapeSupport never rejects and retries on demand, so a down
-  // server at startup is harmless here.
-  void detectBadEscapeSupport(ClickhouseClient);
 
   // prepare disk path
   CargoOptions.pathToCargoFolder = path.resolve(process.cwd(), config.pathToCargoFolder || "cargo_files");
@@ -126,29 +119,57 @@ function init(config: InitConfig): void {
     CargoOptions.maxInsetParts = maxInsetParts;
   }
 
-  // flush in-memory rows to disk when the process is about to die
-  const isToFlushBeforeCrash = config.saveWhenCrash === false ? false : true;
-  if (isToFlushBeforeCrash) {
-    // flush in-memory data when process crash
-    process.on('uncaughtException', (err) => {
-      debuglog("⚠️⚠️⚠️  [flushSyncInMemoryCargo] ⚠️⚠️⚠️  ");
-      for (const tableName in TABLE_NAME_TO_CARGO) {
-        const cargo = TABLE_NAME_TO_CARGO[tableName];
-        cargo.flushSync();
-      }
-      throw err;
-    });
+  ClickhouseClient = createClient(clickhouseClientOption);
 
-    // https://pm2.keymetrics.io/docs/usage/signals-clean-restart/
-    process.on('SIGINT', () => {
-      console.log("⚠️⚠️⚠️  [PM2 STOP SIGNAL] ⚠️⚠️⚠️  ");
-      for (const tableName in TABLE_NAME_TO_CARGO) {
-        const cargo = TABLE_NAME_TO_CARGO[tableName];
-        cargo.flushSync();
-      }
-      setImmediate(() => process.exit());
-    });
+  // Warm up the server-version probe in the background: the result decides
+  // whether INSERTs may carry the bad-escape tolerance setting (v24.4+).
+  // detectBadEscapeSupport never rejects and retries on demand, so a down
+  // server at startup is harmless here.
+  void detectBadEscapeSupport(ClickhouseClient);
+
+  if (config.saveWhenCrash !== false) {
+    process.on("uncaughtExceptionMonitor", onCrash);
+    process.on("SIGINT", onStop);
+    process.on("SIGTERM", onStop);
   }
+  timer = setTimeout(examCargos, 100);
+}
+
+let timer: NodeJS.Timeout | undefined;
+let closing: Promise<void> | undefined;
+let running: Promise<void> | undefined;
+
+function onCrash() {
+  for (const cargo of Object.values(TABLE_NAME_TO_CARGO)) {
+    try { cargo.flushSync(true); } catch (err) { console.error("Emergency flush failed", err); }
+  }
+}
+
+function onStop() {
+  void close().catch(err => {
+    console.error("Cargo shutdown failed", err);
+    process.exitCode = 1;
+  });
+}
+
+export function close(): Promise<void> {
+  if (!ClickhouseClient) return Promise.resolve();
+  if (!closing) closing = drain().finally(() => { closing = undefined; });
+  return closing;
+}
+
+async function drain() {
+  clearTimeout(timer);
+  const results = await Promise.allSettled(Object.values(TABLE_NAME_TO_CARGO).map(c => c.close()));
+  await running;
+  for (const result of results) if (result.status === "rejected") throw result.reason;
+  await ClickhouseClient!.close();
+  ClickhouseClient = null;
+  process.off("SIGINT", onStop);
+  process.off("SIGTERM", onStop);
+  process.off("uncaughtExceptionMonitor", onCrash);
+  for (const key of Object.keys(TABLE_NAME_TO_CARGO)) delete TABLE_NAME_TO_CARGO[key];
+  for (const key of Object.keys(CargoOptions)) delete CargoOptions[key as keyof ICargoOptions];
 }
 
 /**
@@ -159,6 +180,7 @@ function init(config: InitConfig): void {
  */
 function createCargo(tableName?: string, options: TableOptions = {}): Cargo {
   debuglog(`[createCargo] tableName:${tableName}`);
+  assert(!closing, "Closing");
   assert(ClickhouseClient, "ClickHouse-Cargo needs to be inited first");
 
   const theTableName = String(tableName || "").trim();
@@ -204,25 +226,12 @@ async function examOneCargo(cargo: Cargo): Promise<void> {
  * The endless background routine: examine every cargo sequentially, then
  * reschedule itself via setImmediate, padded to roughly one round per second.
  */
-async function examCargos(): Promise<void> {
-  const routineStartAt = Date.now();
-
-  for (const tableName in TABLE_NAME_TO_CARGO) {
-    const cargo = TABLE_NAME_TO_CARGO[tableName];
-    await examOneCargo(cargo);
-  }
-
-  const msSpent = Date.now() - routineStartAt;
-  if (msSpent > 100) {
-    debuglog(`[examCargos] rountine takes ${msSpent}ms`);
-  }
-
-  if (msSpent < 1000) {
-    // sleep till next seconds
-    await new Promise<void>(resolve => setTimeout(resolve, 1000 - msSpent));
-  }
-
-  setImmediate(async () => await examCargos());
+function examCargos() {
+  running = (async () => {
+    for (const cargo of Object.values(TABLE_NAME_TO_CARGO)) await examOneCargo(cargo);
+  })().finally(() => {
+    if (!closing) timer = setTimeout(examCargos, 500);
+  });
 }
 
 // Static initialization from environment:
@@ -237,7 +246,7 @@ if (CLICKHOUSE_CARGO_PROFILE_ENV) {
     profileName += ".json";
   }
 
-  const pathToConfig = path.join(os.homedir(), ".clickhouse-cargo", CLICKHOUSE_CARGO_PROFILE_ENV + ".json");
+  const pathToConfig = path.join(os.homedir(), ".clickhouse-cargo", profileName);
   debuglog("[static init] try auto init from CLICKHOUSE_CARGO_PROFILE");
 
   try {
@@ -247,9 +256,6 @@ if (CLICKHOUSE_CARGO_PROFILE_ENV) {
     debuglog("[static init] FAILED error:", err);
   }
 }
-
-// Start examination routine (small delay so require() can settle first)
-setTimeout(async () => await examCargos(), 100);
 
 /** Whether init() has already run successfully. */
 const isInited = (): boolean => !!ClickhouseClient;

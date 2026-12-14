@@ -10,18 +10,35 @@ describe("dedupeKey before JSONL persistence", () => {
   let folder: string;
   let cargo: Cargo;
 
+  async function readPending(suffix: string) {
+    const names = (await fs.readdir(folder)).filter((n) => n.endsWith(suffix)).sort();
+    return (await Promise.all(names.map((n) => fs.readFile(path.join(folder, n), "utf8")))).join(
+      "",
+    );
+  }
+
   beforeEach(async () => {
     folder = await fs.mkdtemp(path.join(os.tmpdir(), "cargo-dedupe-"));
-    cargo = new Cargo("db.users", {
-      pathToCargoFolder: folder, columns: ["id", "name"], dedupeKey: "id", maxTime: 60000
-    }, client);
+    cargo = new Cargo(
+      "db.users",
+      {
+        pathToCargoFolder: folder,
+        columns: ["id", "name"],
+        dedupeKey: "id",
+        maxTime: 60000,
+      },
+      client,
+    );
   });
   afterEach(() => fs.rm(folder, { recursive: true, force: true }));
   after(() => client.close());
 
   async function rows() {
-    const text = await fs.readFile(cargo.pathToNamedFile, "utf8");
-    return text.trimEnd().split("\n").map(line => JSON.parse(line));
+    const text = await readPending(".pending.jsonl");
+    return text
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line));
   }
 
   it("retains the last complete row, treats zero as a key and preserves unkeyed records", async () => {
@@ -33,8 +50,11 @@ describe("dedupeKey before JSONL persistence", () => {
     cargo.push(0, "last");
     cargo.flushSync();
     assert.deepEqual(await rows(), [
-      { name: "missing" }, { id: null, name: "one" }, { id: null, name: "two" },
-      { id: "0", name: "string key" }, { id: 0, name: "last" }
+      { name: "missing" },
+      { id: null, name: "one" },
+      { id: null, name: "two" },
+      { id: "0", name: "string key" },
+      { id: 0, name: "last" },
     ]);
   });
 
@@ -43,19 +63,41 @@ describe("dedupeKey before JSONL persistence", () => {
     await cargo.flushToFile();
     cargo.push(1, "next window");
     cargo.flushSync();
-    assert.deepEqual(await rows(), [{ id: 1, name: String(cargo.maxRows) }, { id: 1, name: "next window" }]);
+    assert.deepEqual(await rows(), [
+      { id: 1, name: String(cargo.maxRows) },
+      { id: 1, name: "next window" },
+    ]);
   });
 
   it("merges a failed async append with newer input and retains the original count for retry", async () => {
-    await fs.mkdir(cargo.pathToNamedFile); // appendFile will fail with EISDIR
+    await fs.rmdir(folder);
     for (let i = 0; i <= cargo.maxRows; i++) cargo.push(1, String(i));
     cargo.push(2, "carry over");
     const failed = cargo.flushToFile();
     cargo.push(1, "newer during write");
-    await failed;
-    await fs.rmdir(cargo.pathToNamedFile);
+    await assert.rejects(failed);
+    await fs.mkdir(folder);
     await cargo.flushToFile();
-    assert.deepEqual(await rows(), [{ id: 2, name: "carry over" }, { id: 1, name: "newer during write" }]);
+    assert.deepEqual(await rows(), [
+      { id: 2, name: "carry over" },
+      { id: 1, name: "newer during write" },
+    ]);
+  });
+
+  it("rejects values that would silently serialize as null or lose precision", () => {
+    for (const value of [NaN, Infinity, -Infinity, new Date(NaN), Number.MAX_SAFE_INTEGER + 1]) {
+      assert.throws(() => cargo.pushRow({ id: value }));
+    }
+  });
+
+  it("waits for the active write and persists subsequent rows on shutdown", async () => {
+    cargo.pushRow({ id: 1 });
+    const first = cargo.flushToFile(true);
+    cargo.pushRow({ id: 2 });
+    const closing = cargo.close();
+    assert.throws(() => cargo.pushRow({ id: 3 }));
+    await Promise.all([first, closing]);
+    assert.deepEqual(await rows(), [{ id: 1 }, { id: 2 }]);
   });
 
   it("preserves duplicates by default and leaves legacy positional rows alone", async () => {
@@ -68,6 +110,6 @@ describe("dedupeKey before JSONL persistence", () => {
     cargo.push(1);
     cargo.push(1);
     await cargo.flushToFile(true);
-    assert.equal(await fs.readFile(cargo.pathToCargoFile, "utf8"), "[1]\n[1]\n");
+    assert.equal(await readPending(".uncommitted"), "[1]\n[1]\n");
   });
 });

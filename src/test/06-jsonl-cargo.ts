@@ -15,14 +15,27 @@ const url = process.env.CARGO_TEST_URL;
   let folder: string;
   let cargo: Cargo;
 
+  async function readPending(suffix: string) {
+    const names = (await fs.readdir(folder)).filter((n) => n.endsWith(suffix)).sort();
+    return (await Promise.all(names.map((n) => fs.readFile(path.join(folder, n), "utf8")))).join(
+      "",
+    );
+  }
+
   async function createTable() {
-    await client.command({ query: `CREATE TABLE ${table}
-      (text String, added UInt8 DEFAULT 42, id UInt64) ENGINE = Memory` });
+    await client.command({
+      query: `CREATE TABLE ${table}
+      (text String, added UInt8 DEFAULT 42, id UInt64) ENGINE = Memory`,
+    });
   }
 
   beforeEach(async () => {
     folder = await fs.mkdtemp(path.join(os.tmpdir(), "cargo-jsonl-"));
-    cargo = new Cargo(table, { pathToCargoFolder: folder, columns: ["id", "text"], legacyColumns: ["id", "text"] }, client);
+    cargo = new Cargo(
+      table,
+      { pathToCargoFolder: folder, columns: ["id", "text"], legacyColumns: ["id", "text"] },
+      client,
+    );
     await createTable();
   });
 
@@ -34,8 +47,11 @@ const url = process.env.CARGO_TEST_URL;
   after(() => client.close());
 
   async function ids() {
-    const result = await client.query({ query: `SELECT toString(id) AS id FROM ${table} ORDER BY toUInt64(id)`, format: "JSONEachRow" });
-    return (await result.json<{ id: string }>()).map(row => row.id);
+    const result = await client.query({
+      query: `SELECT toString(id) AS id FROM ${table} ORDER BY toUInt64(id)`,
+      format: "JSONEachRow",
+    });
+    return (await result.json<{ id: string }>()).map((row) => row.id);
   }
 
   it("recovers old active and pending arrays alongside named records after columns change", async () => {
@@ -43,15 +59,27 @@ const url = process.env.CARGO_TEST_URL;
     cargo.pushRow({ text: payload, id: 9007199254740993n });
     assert.throws(() => cargo.push(1));
     cargo.flushSync();
-    const lines = (await fs.readFile(cargo.pathToNamedFile, "utf8")).trimEnd().split("\n");
-    assert.deepEqual(lines.map(line => JSON.parse(line)), [{ id: 1, text: payload }, { text: payload, id: "9007199254740993" }]);
+    const lines = (await readPending(".pending.jsonl")).trimEnd().split("\n");
+    assert.deepEqual(
+      lines.map((line) => JSON.parse(line)),
+      [
+        { id: 1, text: payload },
+        { text: payload, id: "9007199254740993" },
+      ],
+    );
 
     await fs.writeFile(cargo.pathToCargoFile, JSON.stringify([2, payload]));
-    await fs.writeFile(cargo.pathToCargoFile + ".abc_1.nocluster.uncommitted", JSON.stringify([3, payload]));
+    await fs.writeFile(
+      cargo.pathToCargoFile + ".abc_1.nocluster.uncommitted",
+      JSON.stringify([3, payload]),
+    );
     await cargo.rotateFile();
     await cargo.commitToClickhouseDB();
     assert.deepEqual(await ids(), ["1", "2", "3", "9007199254740993"]);
-    const result = await client.query({ query: `SELECT DISTINCT added, text FROM ${table}`, format: "JSONEachRow" });
+    const result = await client.query({
+      query: `SELECT DISTINCT added, text FROM ${table}`,
+      format: "JSONEachRow",
+    });
     assert.deepEqual(await result.json(), [{ added: 42, text: payload }]);
     assert.deepEqual(await fs.readdir(folder), []);
   });
@@ -61,7 +89,7 @@ const url = process.env.CARGO_TEST_URL;
     compatible.push(payload, 42, 1);
     compatible.pushRow({ text: payload, id: 2 });
     await compatible.flushToFile(true);
-    assert.equal(await fs.readFile(compatible.pathToCargoFile, "utf8"), JSON.stringify([payload, 42, 1]) + "\n");
+    assert.equal(await readPending(".uncommitted"), JSON.stringify([payload, 42, 1]) + "\n");
     await compatible.rotateFile();
     await Promise.all([compatible.commitToClickhouseDB(), compatible.commitToClickhouseDB()]);
     assert.deepEqual(await ids(), ["1", "2"]);
@@ -78,8 +106,24 @@ const url = process.env.CARGO_TEST_URL;
     await cargo.rotateFile();
     await cargo.commitToClickhouseDB();
     assert.deepEqual(await ids(), ["4"]);
-    assert.deepEqual((await fs.readdir(folder)).sort(), [badJson, badType].map(f => path.basename(f) + ".rejected"));
+    assert.deepEqual(
+      (await fs.readdir(folder)).sort(),
+      [badJson, badType].map((f) => path.basename(f) + ".rejected"),
+    );
     assert.equal(await fs.readFile(badJson + ".rejected", "utf8"), '{"id":1}\n{"id":');
+  });
+
+  it("isolates malformed UUIDs without blocking other files", async () => {
+    await client.command({ query: `ALTER TABLE ${table} ADD COLUMN uuid UUID` });
+    cargo.pushRow({ uuid: "invalid" });
+    cargo.flushSync();
+    cargo.pushRow({ id: 9 });
+    cargo.flushSync();
+    await cargo.commitToClickhouseDB();
+    assert.deepEqual(await ids(), ["9"]);
+    const files = await fs.readdir(folder);
+    assert.equal(files.length, 1);
+    assert(files[0].endsWith(".rejected"));
   });
 
   it("keeps pending data while the target table is absent, then replays it", async () => {

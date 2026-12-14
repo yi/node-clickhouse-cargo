@@ -1,12 +1,5 @@
-/**
- * Cargo — a write-behind buffer for ClickHouse inserts.
- *
- * Rows submitted via {@link Cargo.push} accumulate in memory, are flushed to
- * a local append-only cache file, and are periodically rotated and uploaded
- * to ClickHouse as batch INSERTs. Rotated files that could not be committed
- * (e.g. ClickHouse is down) stay on disk and are retried in later rounds, so
- * no data is lost on server outages or process crashes.
- */
+/** Local write-behind queue. Only closed files are published for upload. */
+import { randomUUID } from "node:crypto";
 import fs from "fs";
 import path from "path";
 import cluster from "cluster";
@@ -102,15 +95,13 @@ export async function detectBadEscapeSupport(client: ClickHouseClient): Promise<
     return supported;
   })();
 
-  CLIENT_TO_BAD_ESCAPE_SUPPORT.set(client, probing);
-
-  try {
-    return await probing;
-  } catch (err) {
-    CLIENT_TO_BAD_ESCAPE_SUPPORT.delete(client); // do not cache failures
-    debuglog(`[detectBadEscapeSupport] probe FAILED, assume unsupported for this round. error:`, err);
+  const safe = probing.catch(err => {
+    CLIENT_TO_BAD_ESCAPE_SUPPORT.delete(client);
+    debuglog("Version probe failed", err);
     return false;
-  }
+  });
+  CLIENT_TO_BAD_ESCAPE_SUPPORT.set(client, safe);
+  return safe;
 }
 
 type RowFormat = "JSONCompactEachRow" | "JSONEachRow";
@@ -133,7 +124,14 @@ function copyColumns(columns?: readonly string[]): readonly string[] | undefined
 }
 
 function normalizeValue(value: unknown): unknown {
-  if (value instanceof Date) return Math.round(value.getTime() / 1000);
+  if (value instanceof Date) {
+    assert(Number.isFinite(value.getTime()), "Invalid Date");
+    return Math.floor(value.getTime() / 1000);
+  }
+  if (typeof value === "number") {
+    assert(Number.isFinite(value), "Non-finite number");
+    assert(!Number.isInteger(value) || Number.isSafeInteger(value), "Unsafe integer, use bigint or string");
+  }
   if (typeof value === "boolean") return Number(value);
   if (typeof value === "bigint") return value.toString();
   return value;
@@ -213,7 +211,7 @@ async function* readRows(files: string[], format: RowFormat) {
 // permission failures and other ambiguous errors must stay retryable.
 function isRowError(error: unknown): boolean {
   return error instanceof Error && "code" in error &&
-    ["6", "7", "26", "27", "38", "41", "72", "117"].includes(String(error.code)) &&
+    ["6", "7", "26", "27", "38", "41", "72", "117", "376"].includes(String(error.code)) &&
     /(?:JSON(?:Compact)?EachRow|While executing \w*InputFormat)/i.test(error.message);
 }
 
@@ -261,7 +259,9 @@ export class Cargo {
   /** Total number of rotations performed by this instance (statistics). */
   private countRotation = 0;
   /** Guard against overlapping async flushToFile calls. */
-  private _isFlushing = false;
+  private pendingFlush?: Promise<void>;
+  private closed = false;
+  private inFlight?: { batch: RowBatch; file: string };
   /** Guard against overlapping async rotateFile calls. */
   private _isFileRotating = false;
   private pendingCommit?: Promise<void>;
@@ -312,6 +312,7 @@ export class Cargo {
    * Nothing is written to disk until the next flush.
    */
   push(...args: unknown[]): void {
+    assert(!this.closed, "Cargo is closed");
     assert(args.length > 0, "blank row can not be accepted.");
 
     if (this.columns) {
@@ -319,11 +320,13 @@ export class Cargo {
       this.pushRow(Object.fromEntries(this.columns.map((name, i) => [name, args[i]])));
       return;
     }
+    assert(!this.legacyColumns, "Set columns for new positional writes when legacyColumns is configured");
     this.cachedRows.add(JSON.stringify(args.map(normalizeValue)));
   }
 
   /** Queue a named JSONEachRow object without contacting ClickHouse. */
   pushRow(row: Record<string, unknown>): void {
+    assert(!this.closed, "Cargo is closed");
     assert(row && (Object.getPrototypeOf(row) === Object.prototype || Object.getPrototypeOf(row) === null),
       "pushRow() expects a plain object");
     const entries = Object.entries(row);
@@ -345,37 +348,66 @@ export class Cargo {
     ] as const;
   }
 
-  async flushToFile(forced?: boolean): Promise<void> {
-    const count = this.cachedRows.count + this.namedRows.count;
-    if (!count || this._isFlushing) return;
-    if (!forced && count <= this.maxRows && Date.now() <= this.lastFlushAt + this.maxTime) return;
-    this._isFlushing = true;
-    try {
-      for (const { slot, file, dedupe } of this.buffers()) {
-        const batch = this[slot];
-        if (!batch.count) continue;
-        this[slot] = new RowBatch(dedupe);
-        try {
-          await fsAsync.appendFile(file, batch.toJSONL());
-        } catch (err) {
-          batch.appendNewer(this[slot]);
-          this[slot] = batch;
-          debuglog(`[flushToFile] Retained buffered rows for ${file}`, err);
-        }
-      }
-      this.lastFlushAt = Date.now();
-    } finally {
-      this._isFlushing = false;
-    }
+  private destination(file: string): string {
+    const named = file === this.pathToNamedFile;
+    const stem = named ? file.slice(0, -6) : file;
+    const id = Date.now().toString(36) + "_" + (++StaticCountWithinProcess).toString().padStart(12,"0") + "-" + randomUUID();
+    return stem + "." + id + "." + CLUSTER_WORKER_ID + (named ? NAMED_PENDING : EXTNAME_UNCOMMITTED);
   }
 
-  flushSync(): void {
+  async flushToFile(forced = false): Promise<void> {
+    while (this.pendingFlush) await this.pendingFlush;
+    const count = this.cachedRows.count + this.namedRows.count;
+    if (!count || (!forced && count < this.maxRows && Date.now() < this.lastFlushAt + this.maxTime)) return;
+    this.pendingFlush = this.persist().finally(() => { this.pendingFlush = undefined; });
+    return this.pendingFlush;
+  }
+
+  private async persist(): Promise<void> {
     for (const { slot, file, dedupe } of this.buffers()) {
       const batch = this[slot];
       if (!batch.count) continue;
-      fs.appendFileSync(file, batch.toJSONL());
+      const dest = this.destination(file);
+      const data = batch.toJSONL();
+      const temp = dest + ".writing." + process.pid + "." + Buffer.byteLength(data);
+      this[slot] = new RowBatch(dedupe);
+      this.inFlight = { batch, file };
+      try {
+        await fsAsync.writeFile(temp, data, { flag: "wx" });
+        await fsAsync.rename(temp, dest);
+      } catch (err) {
+        batch.appendNewer(this[slot]);
+        this[slot] = batch;
+        await fsAsync.unlink(temp).catch(() => {});
+        throw err;
+      } finally {
+        this.inFlight = undefined;
+      }
+    }
+    this.lastFlushAt = Date.now();
+  }
+
+  private publishSync(file: string, batch: RowBatch): void {
+    const dest = this.destination(file);
+    const data = batch.toJSONL();
+    const temp = dest + ".writing." + process.pid + "." + Buffer.byteLength(data);
+    fs.writeFileSync(temp, data, { flag: "wx" });
+    fs.renameSync(temp, dest);
+  }
+
+  flushSync(crashing = false): void {
+    if (crashing && this.inFlight) this.publishSync(this.inFlight.file, this.inFlight.batch);
+    for (const { slot, file, dedupe } of this.buffers()) {
+      if (!this[slot].count) continue;
+      this.publishSync(file, this[slot]);
       this[slot] = new RowBatch(dedupe);
     }
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    await this.flushToFile(true);
+    await this.pendingCommit;
   }
 
   private formatOf(file: string): RowFormat {
@@ -486,6 +518,7 @@ export class Cargo {
    * @returns true if a rotation happened, false otherwise
    */
   async rotateFile(): Promise<boolean> {
+    await this.pendingFlush;
     if (this._isFileRotating) {
       debuglog("[rotateFile] SKIP @_isFileRotating");
       return false;
@@ -495,12 +528,10 @@ export class Cargo {
 
     try {
       let rotated = false;
-      for (const [file, suffix] of [[this.pathToCargoFile, EXTNAME_UNCOMMITTED], [this.pathToNamedFile, NAMED_PENDING]]) {
+      for (const file of [this.pathToCargoFile, this.pathToNamedFile]) {
         try {
           if (!(await fsAsync.stat(file)).size) continue;
-          const stem = suffix === NAMED_PENDING ? file.slice(0, -".jsonl".length) : file;
-          const id = `${Date.now().toString(36)}_${++StaticCountWithinProcess}.${CLUSTER_WORKER_ID}`;
-          await fsAsync.rename(file, `${stem}.${id}${suffix}`);
+          await fsAsync.rename(file, this.destination(file));
           rotated = true;
         } catch (err) {
           if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
@@ -546,9 +577,25 @@ export class Cargo {
         return name.slice(namedPrefix.length, -NAMED_PENDING.length);
       return "";
     }
+    // A process may have died between close and rename. Never read live writers.
+    for (const name of filenames) {
+      const match = /^(.*)\.writing\.(\d+)\.(\d+)$/.exec(name);
+      if (!match || !rotationId(match[1])) continue;
+      try { process.kill(Number(match[2]), 0); continue; }
+      catch (err) { if ((err as NodeJS.ErrnoException).code !== "ESRCH") continue; }
+      const file = path.join(this.pathToCargoFolder, name);
+      try {
+        if ((await fsAsync.stat(file)).size !== Number(match[3])) {
+          await this.quarantine(file, "Interrupted write");
+        } else {
+          await fsAsync.rename(file, path.join(this.pathToCargoFolder, match[1]));
+          filenames.push(match[1]);
+        }
+      } catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
+    }
     filenames = filenames.filter(name => /^[a-z0-9]+_[^.]+\.[^.]+$/i.test(rotationId(name)));
     // Drain the oldest files first, even when new rotations keep arriving.
-    filenames.sort((a, b) => parseInt(rotationId(a), 36) - parseInt(rotationId(b), 36));
+    filenames.sort((a, b) => parseInt(rotationId(a), 36) - parseInt(rotationId(b), 36) || rotationId(a).localeCompare(rotationId(b)));
 
     // Truncate filenames if too long
     filenames = filenames.slice(0, this.maxInsetParts);
