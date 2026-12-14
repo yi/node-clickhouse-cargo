@@ -18,7 +18,7 @@ import { createClient } from "@clickhouse/client";
 import type { ClickHouseClient, ClickHouseClientConfigOptions } from "@clickhouse/client";
 import debug from "debug";
 import { Cargo, detectBadEscapeSupport } from "./cargo";
-import type { CargoOptions as ICargoOptions, TableOptions } from "./cargo";
+import type { CargoOptions as ICargoOptions, TableOptions, BufferOptions } from "./cargo";
 
 /** Identifies this process in log lines ("nocluster" when not running under cluster). */
 const CLUSTER_WORKER_ID = cluster.isPrimary ? "nocluster" : String(cluster.worker!.id);
@@ -37,7 +37,7 @@ const CargoOptions: Partial<ICargoOptions> = {};
 let ClickhouseClient: ClickHouseClient | null = null;
 
 /** Configuration of `init()`: @clickhouse/client options plus cargo-specific tuning. */
-export interface InitConfig extends Omit<ClickHouseClientConfigOptions, "url"> {
+export interface InitConfig extends Omit<ClickHouseClientConfigOptions, "url">, BufferOptions {
   /** ClickHouse server base URL. Required. */
   url: string;
   /** Folder for cargo cache files, resolved against cwd. Default "cargo_files". */
@@ -119,6 +119,10 @@ function init(config: InitConfig): void {
     CargoOptions.maxInsetParts = maxInsetParts;
   }
 
+  CargoOptions.maxBufferedRows = config.maxBufferedRows;
+  CargoOptions.maxBufferedBytes = config.maxBufferedBytes;
+  CargoOptions.onFlushError = config.onFlushError;
+  CargoOptions.onCommitError = config.onCommitError;
   ClickhouseClient = createClient(clickhouseClientOption);
 
   // Warm up the server-version probe in the background: the result decides
@@ -228,7 +232,7 @@ async function examOneCargo(cargo: Cargo): Promise<void> {
  */
 function examCargos() {
   running = (async () => {
-    for (const cargo of Object.values(TABLE_NAME_TO_CARGO)) await examOneCargo(cargo);
+    await Promise.all(Object.values(TABLE_NAME_TO_CARGO).map(examOneCargo));
   })().finally(() => {
     if (!closing) timer = setTimeout(examCargos, 500);
   });

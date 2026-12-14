@@ -8,7 +8,7 @@ import { Readable } from "node:stream";
 import { createInterface } from "node:readline";
 import type { ClickHouseClient, InsertResult } from "@clickhouse/client";
 import debug from "debug";
-import { isThisLeader } from "./leader_election";
+
 
 // Use fs.promises API for async file operations
 const fsAsync = fs.promises;
@@ -142,6 +142,8 @@ type RowKey = string | number | symbol;
 /** One flush window. count tracks accepted inputs, even when keys repeat. */
 class RowBatch {
   count = 0;
+  bytes = 0;
+  get size() { return this.byKey?.size ?? this.lines.length; }
   private lines: string[] = [];
   private byKey?: Map<RowKey, string>;
 
@@ -149,7 +151,13 @@ class RowBatch {
     if (dedupe) this.byKey = new Map();
   }
 
-  add(line: string, key?: string | number): void {
+  add(line: string, key: string | number | undefined, rowsLeft: number, bytesLeft: number): boolean {
+    const previous = key === undefined ? undefined : this.byKey?.get(key);
+    const delta = Buffer.byteLength(line) + 1 - (previous ? Buffer.byteLength(previous) + 1 : 0);
+    if ((!previous && rowsLeft < 1) || delta > bytesLeft) {
+      throw new RangeError("Cargo buffer full: retry after a successful flush");
+    }
+    this.bytes += delta;
     if (this.byKey) {
       const rowKey = key ?? Symbol();
       this.byKey.delete(rowKey);
@@ -158,6 +166,7 @@ class RowBatch {
       this.lines.push(line);
     }
     this.count++;
+    return previous !== undefined;
   }
 
   toJSONL(): string {
@@ -167,8 +176,11 @@ class RowBatch {
 
   /** Restore a failed batch, applying rows accepted during I/O last. */
   appendNewer(newer: RowBatch): void {
+    this.bytes += newer.bytes;
     if (this.byKey && newer.byKey) {
       for (const [key, line] of newer.byKey) {
+        const old = this.byKey.get(key);
+        if (old) this.bytes -= Buffer.byteLength(old) + 1;
         this.byKey.delete(key);
         this.byKey.set(key, line);
       }
@@ -177,6 +189,10 @@ class RowBatch {
     }
     this.count += newer.count;
   }
+}
+
+function originalName(file: string) {
+  return file.replace(/\.uploading\.\d+\.[a-f0-9-]+$/, "");
 }
 
 class InvalidCargoRow extends Error {}
@@ -216,7 +232,14 @@ function isRowError(error: unknown): boolean {
 }
 
 /** Constructor options of a Cargo. */
-export interface CargoOptions extends TableOptions {
+export interface BufferOptions {
+  maxBufferedRows?: number;
+  maxBufferedBytes?: number;
+  onFlushError?: (error: unknown, table: string) => void;
+  onCommitError?: (error: unknown, table: string) => void;
+}
+
+export interface CargoOptions extends TableOptions, BufferOptions {
   /** Folder holding the cargo cache files. Required. */
   pathToCargoFolder: string;
   /** Max age (ms) of the in-memory buffer before it is flushed to file. Default 1000. */
@@ -254,10 +277,11 @@ export class Cargo {
   private cachedRows = new RowBatch(false);
   /** Timestamp of the last flush, used together with maxTime. */
   private lastFlushAt: number = Date.now();
-  /** Timestamp of the last successful commit round, used together with commitInterval. */
-  private lastCommitAt: number = Date.now();
-  /** Total number of rotations performed by this instance (statistics). */
-  private countRotation = 0;
+  private nextCommit: number;
+  private failures = 0;
+  private deduplicated = 0;
+  private readonly limits: BufferOptions;
+  private uploading?: Promise<void>;
   /** Guard against overlapping async flushToFile calls. */
   private pendingFlush?: Promise<void>;
   private closed = false;
@@ -283,6 +307,11 @@ export class Cargo {
     this.commitInterval = Math.max(parseInt(String(options.commitInterval)) || DEFAULT_COMMIT_INTERVAL, this.maxTime);
     this.maxInsetParts = Math.max(parseInt(String(options.maxInsetParts)) || DEFAULT_MAX_INSET_PARTS, 1);
 
+    this.nextCommit = Date.now() + this.commitInterval;
+    this.limits = { ...options };
+    for (const limit of [options.maxBufferedRows, options.maxBufferedBytes]) {
+      assert(limit === undefined || (Number.isSafeInteger(limit) && limit > 0), "Expected positive buffer limit");
+    }
     // Configure paths and HTTP options
     assert(options.pathToCargoFolder, "missing required option: pathToCargoFolder");
     this.pathToCargoFolder = options.pathToCargoFolder;
@@ -321,7 +350,7 @@ export class Cargo {
       return;
     }
     assert(!this.legacyColumns, "Set columns for new positional writes when legacyColumns is configured");
-    this.cachedRows.add(JSON.stringify(args.map(normalizeValue)));
+    this.enqueue(this.cachedRows, JSON.stringify(args.map(normalizeValue)));
   }
 
   /** Queue a named JSONEachRow object without contacting ClickHouse. */
@@ -338,7 +367,28 @@ export class Cargo {
     const key: unknown = this.dedupeKey !== undefined && Object.prototype.hasOwnProperty.call(normalized, this.dedupeKey)
       ? normalized[this.dedupeKey] : undefined;
     const scalar = typeof key === "string" || (typeof key === "number" && Number.isFinite(key));
-    this.namedRows.add(JSON.stringify(normalized), scalar ? key : undefined);
+    this.enqueue(this.namedRows, JSON.stringify(normalized), scalar ? key : undefined);
+  }
+
+  private usage() {
+    return {
+      rows: this.cachedRows.size + this.namedRows.size + (this.inFlight?.batch.size ?? 0),
+      bytes: this.cachedRows.bytes + this.namedRows.bytes + (this.inFlight?.batch.bytes ?? 0)
+    };
+  }
+
+  private enqueue(batch: RowBatch, line: string, key?: string | number) {
+    const { rows, bytes } = this.usage();
+    if (batch.add(line, key, (this.limits.maxBufferedRows ?? Infinity) - rows,
+      (this.limits.maxBufferedBytes ?? Infinity) - bytes)) this.deduplicated++;
+  }
+
+  private report(kind: "onFlushError" | "onCommitError", error: unknown) {
+    const handler = this.limits[kind];
+    if (!handler) return console.error("[clickhouse-cargo]", this.tableName, kind, error);
+    try {
+      Promise.resolve(handler(error, this.tableName)).catch(err => console.error("Cargo notification failed", err));
+    } catch (err) { console.error("Cargo notification failed", err); }
   }
 
   private buffers() {
@@ -359,7 +409,7 @@ export class Cargo {
     while (this.pendingFlush) await this.pendingFlush;
     const count = this.cachedRows.count + this.namedRows.count;
     if (!count || (!forced && count < this.maxRows && Date.now() < this.lastFlushAt + this.maxTime)) return;
-    this.pendingFlush = this.persist().finally(() => { this.pendingFlush = undefined; });
+    this.pendingFlush = this.persist().catch(error => { this.report("onFlushError", error); throw error; }).finally(() => { this.pendingFlush = undefined; });
     return this.pendingFlush;
   }
 
@@ -407,10 +457,12 @@ export class Cargo {
   async close(): Promise<void> {
     this.closed = true;
     await this.flushToFile(true);
+    await this.uploading;
     await this.pendingCommit;
   }
 
   private formatOf(file: string): RowFormat {
+    file = originalName(file);
     return path.basename(file) === path.basename(this.pathToNamedFile) || file.endsWith(NAMED_PENDING) ? "JSONEachRow" : "JSONCompactEachRow";
   }
 
@@ -435,8 +487,9 @@ export class Cargo {
   }
 
   private async quarantine(file: string, reason: unknown): Promise<void> {
-    await fsAsync.rename(file, file + ".rejected");
-    console.error(`[clickhouse-cargo] Preserved ${file}.rejected for repair:`, reason);
+    const rejected = originalName(file) + ".rejected";
+    await fsAsync.rename(file, rejected);
+    console.error(`[clickhouse-cargo] Preserved ${rejected} for repair:`, reason);
   }
 
   private async commitBatch(files: string[], format: RowFormat): Promise<void> {
@@ -474,39 +527,25 @@ export class Cargo {
     }
   }
 
-  /**
-   * Periodic routine driving the whole write-behind pipeline:
-   * flush memory to file, then — rate-limited by commitInterval and only for
-   * the cluster leader — rotate the cache file and commit rotations to
-   * ClickHouse. All errors are swallowed (and logged) so the routine can be
-   * called forever by the scheduler in index.ts.
-   */
+  /** Disk progress never waits for ClickHouse. Each table has at most one upload in flight. */
   async exam(): Promise<void> {
+    if (this.closed) return;
+    try { await this.flushToFile(); } catch { /* retained and reported */ }
+    if (this.closed || this.uploading || Date.now() < this.nextCommit) return;
+    this.uploading = this.uploadRound().finally(() => { this.uploading = undefined; });
+  }
+
+  private async uploadRound() {
     try {
-      await this.flushToFile();
-    } catch (err) {
-      debuglog(`[exam ${this.tableName}] ABORT fail to flush. error:`, err);
-      return;
-    }
-
-    if (!(Date.now() > this.lastCommitAt + this.commitInterval)) {
-      return;
-    }
-
-    if (!isThisLeader()) {
-      debuglog(`[exam ${this.tableName}] CANCLE NOT leadWorkerId`);
-      // non-leader skip 10 commit rounds
-      this.lastCommitAt = Date.now() + this.commitInterval * 10;
-      return;
-    }
-
-    try {
-      const hasRotation = await this.rotateFile();
-      this.countRotation += Number(hasRotation);
+      await this.rotateFile();
       await this.commitToClickhouseDB();
-      this.lastCommitAt = Date.now();
+      this.failures = 0;
     } catch (err) {
-      debuglog(`[exam ${this.tableName}] FAILED to commit. error:`, err);
+      this.failures++;
+      this.report("onCommitError", err);
+    } finally {
+      const delay = Math.min(300000, this.commitInterval * 2 ** Math.min(this.failures, 16));
+      this.nextCommit = Date.now() + Math.max(this.commitInterval, delay);
     }
   }
 
@@ -556,18 +595,7 @@ export class Cargo {
   }
 
   private async commitRotations(): Promise<void> {
-    let filenames: string[];
-    try {
-      filenames = await fsAsync.readdir(this.pathToCargoFolder);
-    } catch (err) {
-      debuglog("[commitToClickhouseDB > ls] FAILED error:", err);
-      return;
-    }
-
-    if (!Array.isArray(filenames) || !filenames.length) {
-      return;
-    }
-
+    let filenames = await fsAsync.readdir(this.pathToCargoFolder);
     const legacyPrefix = FILENAME_PREFIX + this.tableName + ".";
     const namedPrefix = "cargo-v2_" + this.tableName + ".";
     function rotationId(name: string): string {
@@ -579,13 +607,14 @@ export class Cargo {
     }
     // A process may have died between close and rename. Never read live writers.
     for (const name of filenames) {
-      const match = /^(.*)\.writing\.(\d+)\.(\d+)$/.exec(name);
-      if (!match || !rotationId(match[1])) continue;
+      const match = /^(.*)\.writing\.(\d+)\.(\d+)$/.exec(name)
+        ?? /^(.*)\.uploading\.(\d+)\.[a-f0-9-]+$/.exec(name);
+      if (!match || !/^[a-z0-9]+_[^.]+\.[^.]+$/i.test(rotationId(match[1]))) continue;
       try { process.kill(Number(match[2]), 0); continue; }
       catch (err) { if ((err as NodeJS.ErrnoException).code !== "ESRCH") continue; }
       const file = path.join(this.pathToCargoFolder, name);
       try {
-        if ((await fsAsync.stat(file)).size !== Number(match[3])) {
+        if (match[3] && (await fsAsync.stat(file)).size !== Number(match[3])) {
           await this.quarantine(file, "Interrupted write");
         } else {
           await fsAsync.rename(file, path.join(this.pathToCargoFolder, match[1]));
@@ -603,7 +632,26 @@ export class Cargo {
     // Add full file paths
     filenames = filenames.map(item => path.join(this.pathToCargoFolder, item));
 
-    // Submit each local uncommit
-    await this.uploadLocalUncommitsToClickhouse(filenames);
+    // POSIX rename is the exclusive claim. A competing worker sees ENOENT.
+    const claimed: string[] = [];
+    const suffix = ".uploading." + process.pid + "." + randomUUID();
+    try {
+      for (const file of filenames) {
+        try {
+          await fsAsync.rename(file, file + suffix);
+          claimed.push(file + suffix);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
+      }
+      await this.uploadLocalUncommitsToClickhouse(claimed);
+    } finally {
+      // Successful and quarantined files have already left the claimed set.
+      const releases = await Promise.allSettled(claimed.map(async file => {
+        try { await fsAsync.rename(file, originalName(file)); }
+        catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
+      }));
+      for (const release of releases) if (release.status === "rejected") throw release.reason;
+    }
   }
 }
