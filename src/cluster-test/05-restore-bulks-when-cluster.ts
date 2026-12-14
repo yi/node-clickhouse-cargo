@@ -1,101 +1,71 @@
-import { createCargo, isInited, getClickhouseClient } from "../";
-import debug from "debug";
-import assert from "assert";
-import fs from "fs";
-import path from "path";
-import cluster from 'cluster';
-import { rimrafSync } from 'rimraf';
-import { mkdirp } from 'mkdirp';
+import { randomUUID } from "node:crypto";
+import { fork } from "node:child_process";
+import { once } from "node:events";
+import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Cargo } from "../cargo";
+import { createClient } from "@clickhouse/client";
 
-const debuglog = debug("chcargo:cluster-test:05");
-
-const TABLE_NAME = "default.unittest05";
-
-let STATEMENT_CREATE_TABLE = `CREATE TABLE ${TABLE_NAME}
-(
-  \`time\` DateTime ,
-  \`step\`  UInt32,
-  \`pos_id\` String DEFAULT ''
-)
-ENGINE = Memory()`;
-
-STATEMENT_CREATE_TABLE = STATEMENT_CREATE_TABLE.replace(/\n|\r/g, ' ');
-
-const STATEMENT_DROP_TABLE = `DROP TABLE IF EXISTS ${TABLE_NAME}`;
-const NUM_OF_LINE = 12;
-const folderOfCargoFile = path.join(process.cwd(), "cargo_files");
-
-// clean up local cargo files before test
-rimrafSync(folderOfCargoFile);
-mkdirp.sync(folderOfCargoFile);
-
-function prepareBulkCachFile(tableName: string, label?: string): void {
-  const theFilepath = path.join(
-    process.cwd(),
-    "cargo_files",
-    `cargo_${tableName}.${Date.now().toString(36)}_unittest.nocluster.uncommitted`
-  );
-
-  debuglog("[prepare] theFilepath:", theFilepath);
-
-  let content = "";
-  for (let i = 0; i < NUM_OF_LINE; i++) {
-    const arr = [Math.round(Date.now() / 1000), i, label || "cluster-cargo"];
-    content += JSON.stringify(arr) + "\n";
+async function main() {
+  const client = createClient({ url: process.env.CARGO_TEST_URL });
+  const [, , dir, worker, table] = process.argv;
+  if (dir) {
+    const cargo = new Cargo(table, { pathToCargoFolder: dir }, client);
+    if (worker === "upload") await cargo.commitToClickhouseDB();
+    else
+      for (let i = 0; i < 10; i++) {
+        cargo.pushRow({ id: worker + "-" + i });
+        await cargo.flushToFile(true);
+      }
+    await cargo.close();
+    await client.close();
+    return;
   }
-  content = content.substr(0, content.length - 1);
-  fs.writeFileSync(theFilepath, content);
-}
-
-async function main(): Promise<void> {
-  if (cluster.isPrimary) {
-    debuglog("[isPrimary] rebuild data table");
-    const clickHouseClient = getClickhouseClient()!;
-
-    await clickHouseClient.exec({
-      query: STATEMENT_DROP_TABLE
-    });
-
-    await clickHouseClient.exec({
-      query: STATEMENT_CREATE_TABLE
-    });
-
-    prepareBulkCachFile(TABLE_NAME, "~batchAAA");
-    prepareBulkCachFile(TABLE_NAME, "~batchBBB");
-
-    const proc = () => {
-      // spawn worker
-      for (let i = 0; i < 8; i++) {
-        cluster.fork();
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), "cargo-workers-"));
+  const nameOfTable = "cargo_" + randomUUID().replace(/-/g, "");
+  try {
+    const results = await Promise.all(
+      Array.from({ length: 4 }, async (_, i) =>
+        once(fork(__filename, [folder, String(i), nameOfTable]), "exit"),
+      ),
+    );
+    assert(results.every(([code]) => code === 0));
+    const names = await fs.readdir(folder);
+    assert.equal(names.length, 40);
+    const ids = new Set<string>();
+    for (const name of names) {
+      assert(name.endsWith(".pending.jsonl"));
+      ids.add(JSON.parse(await fs.readFile(path.join(folder, name), "utf8")).id);
+    }
+    assert.equal(ids.size, 40);
+    console.log("Verified 40 unique flushed rows across four processes");
+    if (process.env.CARGO_TEST_URL) {
+      await client.command({ query: `CREATE TABLE ${nameOfTable} (id String) ENGINE=Memory` });
+      try {
+        const uploads = await Promise.all(
+          Array.from({ length: 4 }, () =>
+            once(fork(__filename, [folder, "upload", nameOfTable]), "exit"),
+          ),
+        );
+        assert(uploads.every(([code]) => code === 0));
+        const result = await client.query({
+          query: `SELECT id FROM ${nameOfTable}`,
+          format: "JSONEachRow",
+        });
+        const rows = await result.json<{ id: string }>();
+        assert.equal(rows.length, 40);
+        assert.deepEqual(new Set(rows.map((r) => r.id)), ids);
+        assert.deepEqual(await fs.readdir(folder), []);
+        console.log("Four competing uploaders inserted every ID exactly once in this run");
+      } finally {
+        await client.command({ query: `DROP TABLE ${nameOfTable}` });
       }
-    };
-
-    proc();
-    setInterval(proc, 20000);
-
-  } else {
-    debuglog(`[isWorker ${cluster.worker!.id}]`);
-    const theCargo = createCargo(TABLE_NAME);
-    let StartCountWithinProcess = 0;
-
-    const proc = () => {
-      const mark = `worker@${cluster.worker!.id}:${StartCountWithinProcess++}`;
-      debuglog("proc insert: ", mark);
-
-      for (let i = 0; i < NUM_OF_LINE; i++) {
-        theCargo.push(new Date(), i, mark);
-      }
-    };
-
-    setInterval(proc, 2000);
-
-    const crashProc = () => {
-      // @ts-expect-error intentionally crash the worker to test flush-on-crash
-      nonExistingFunc();
-    };
-
-    setTimeout(crashProc, 10000 + Math.random() * 60000 >>> 0);
+    }
+  } finally {
+    await client.close();
+    await fs.rm(folder, { recursive: true, force: true });
   }
 }
-
-main();
+void main();

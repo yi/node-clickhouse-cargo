@@ -1,16 +1,22 @@
+import { init, close } from "../";
+import { randomUUID } from "node:crypto";
+import os from "node:os";
 import { createCargo, getClickhouseClient } from "../";
 import debug from "debug";
 import assert from "assert";
 import fs from "fs";
 import path from "path";
-import { rimrafSync } from 'rimraf';
-import { mkdirp } from 'mkdirp';
-import { sleep } from "../utils";
 import type { Cargo } from "../cargo";
 
 const debuglog = debug("chcargo:test:04");
 
-const TABLE_NAME = "default.unittest04";
+const folder = fs.mkdtempSync(path.join(os.tmpdir(), "cargo-unit-"));
+init({
+  url: process.env.CARGO_TEST_URL || "http://127.0.0.1:1",
+  pathToCargoFolder: folder,
+  commitInterval: 60000,
+});
+const TABLE_NAME = "default.cargo_" + randomUUID().replace(/-/g, "");
 
 let STATEMENT_CREATE_TABLE = `CREATE TABLE IF NOT EXISTS ${TABLE_NAME}
 (
@@ -20,7 +26,7 @@ let STATEMENT_CREATE_TABLE = `CREATE TABLE IF NOT EXISTS ${TABLE_NAME}
 )
 ENGINE = Memory()`;
 
-STATEMENT_CREATE_TABLE = STATEMENT_CREATE_TABLE.replace(/\n|\r/g, ' ');
+STATEMENT_CREATE_TABLE = STATEMENT_CREATE_TABLE.replace(/\n|\r/g, " ");
 
 const columnValueString = Date.now().toString(36);
 
@@ -32,36 +38,31 @@ const NUM_OF_LINE = 339;
 const NUM_OF_FILES = 111;
 const TOTAL_ROWS = NUM_OF_LINE * NUM_OF_FILES;
 
-describe("restore-local-rotations", function() {
+(process.env.CARGO_TEST_URL ? describe : describe.skip)("restore-local-rotations", function () {
   this.timeout(200000);
 
   let theCargo: Cargo | null = null;
 
-  before(async function() {
-    debuglog("[before]");
+  before(async function () {
+    assert(process.env.CARGO_TEST_URL);
     // clean up clickhouse table
     const client = getClickhouseClient()!;
     await client.exec({
-      query: STATEMENT_DROP_TABLE
+      query: STATEMENT_DROP_TABLE,
     });
     await client.exec({
-      query: STATEMENT_CREATE_TABLE
+      query: STATEMENT_CREATE_TABLE,
     });
     theCargo = createCargo(TABLE_NAME);
-    // clean up cargo file
-    const folderOfCargoFile = path.dirname(theCargo.pathToCargoFile);
-    rimrafSync(folderOfCargoFile);
-    mkdirp.sync(folderOfCargoFile);
   });
 
-  after(function() {
-    process.exit(0);
-  });
-
-  it("prepare local rotations", async function() {
+  it("prepare local rotations", async function () {
     for (let j = 0; j < NUM_OF_FILES; j++) {
       try {
-        const theFilepath = path.join(process.cwd(), "cargo_files", `cargo_${TABLE_NAME}.${(Date.now() + j).toString(36)}_unittest.nocluster.uncommitted`);
+        const theFilepath = path.join(
+          folder,
+          `cargo_${TABLE_NAME}.${(Date.now() + j).toString(36)}_unittest.nocluster.uncommitted`,
+        );
         debuglog(`[prepare ${j}] theFilepath:`, theFilepath);
 
         let content = "";
@@ -75,23 +76,36 @@ describe("restore-local-rotations", function() {
         console.log("failed error:", err);
       }
     }
-    await sleep(30); // wait file stream flush
+    await theCargo!.commitToClickhouseDB();
+    await theCargo!.commitToClickhouseDB();
   });
 
-  it("local bulks should be commit to ClickHouse", async function() {
+  it("local bulks should be commit to ClickHouse", async function () {
     const client = getClickhouseClient()!;
     const resultSet = await client.query({
       query: STATEMENT_SELECT,
-      format: 'JSON'
+      format: "JSON",
     });
     const result = await resultSet.json<{ step: number }>();
     const { data } = result;
 
     debuglog(`[read db] data length:${data.length}`);
-    assert(data.length === TOTAL_ROWS, `unmatching row length local:${TOTAL_ROWS}, remote:${data.length}`);
+    assert(
+      data.length === TOTAL_ROWS,
+      `unmatching row length local:${TOTAL_ROWS}, remote:${data.length}`,
+    );
 
     for (let i = 0; i < TOTAL_ROWS; i++) {
       assert(data[i].step === i, `unmatching field ${JSON.stringify(data[i])} `);
     }
   });
+});
+
+after(async () => {
+  await getClickhouseClient()!.command({ query: STATEMENT_DROP_TABLE });
+});
+
+after(async () => {
+  await close();
+  fs.rmSync(folder, { recursive: true, force: true });
 });
