@@ -1,18 +1,21 @@
-import fs from 'fs';
-import path from 'path';
-import assert from 'assert';
-import _ from 'lodash';
+import fs from "fs";
+import path from "path";
+import assert from "assert";
+import _ from "lodash";
 
 const { log } = console;
 
 // Get the first command line argument
 const getFirstArgv = (): string => {
-  return String((process.argv || [])[2] || '').trim();
+  return String((process.argv || [])[2] || "").trim();
 };
 
 const main = (): void => {
   const pathToCargoFiles = getFirstArgv();
-  assert(fs.statSync(pathToCargoFiles).isDirectory(), `path: ${pathToCargoFiles} is not a directory.`);
+  assert(
+    fs.statSync(pathToCargoFiles).isDirectory(),
+    `path: ${pathToCargoFiles} is not a directory.`,
+  );
 
   const listOfFiles = fs.readdirSync(pathToCargoFiles);
 
@@ -23,9 +26,9 @@ const main = (): void => {
 
   for (const filename of listOfFiles) {
     const pathToFile = path.join(pathToCargoFiles, filename);
-    log('chking: ', pathToFile);
+    log("chking: ", pathToFile);
 
-    const data = fs.readFileSync(pathToFile, { encoding: 'utf8' });
+    const data = fs.readFileSync(pathToFile, { encoding: "utf8" });
     const lines = data.split(/\r|\n/);
 
     for (let ln = 0; ln < lines.length; ln++) {
@@ -37,7 +40,7 @@ const main = (): void => {
       try {
         const res = JSON.parse(line);
         log(res);
-      } catch (error) {
+      } catch {
         log(`FOUND INVALID LINE ${ln}, at file:${pathToFile}, content: `, line);
       }
     }

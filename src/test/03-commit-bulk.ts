@@ -59,11 +59,11 @@ const NUM_OF_LINE = 27891; // NOTE: bulk flushs every 100 lines
       theCargo!.push(new Date(), i, columnValueString);
     }
     await theCargo!.flushToFile(true);
-    await theCargo!.commitToClickhouseDB(); // wait file stream flush
+    await theCargo!.commitToClickhouseDB();
   });
 
   it("bulk should committed", function (done) {
-    assert(!fs.existsSync(theCargo!.pathToCargoFile), "local file must be cleared");
+    assert.deepStrictEqual(fs.readdirSync(folder), []);
     done();
   });
 

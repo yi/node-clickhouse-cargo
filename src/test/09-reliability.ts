@@ -129,4 +129,81 @@ describe("reliability", function () {
     assert.equal(attempts, 1);
     assert((await fs.readdir(folder)).every((n) => n.endsWith(".pending.jsonl")));
   });
+
+  it("reports local memory and shared queue stats for this table only", async () => {
+    const cargo = new Cargo(
+      "users",
+      { pathToCargoFolder: folder, dedupeKey: "id" },
+      client as unknown as ClickHouseClient,
+    );
+    cargo.pushRow({ id: 1 });
+    cargo.pushRow({ id: 1 });
+    const memory = await cargo.getStats();
+    assert.equal(memory.bufferedRows, 1);
+    assert.equal(memory.deduplicatedRows, 1);
+    assert.equal(memory.bufferedBytes, 9);
+    cargo.flushSync();
+    await fs.writeFile(path.join(folder, "cargo-v2_users.other.a_1.1.pending.jsonl"), "{}");
+    const disk = await cargo.getStats();
+    assert.equal(disk.pendingFiles, 1);
+    assert.equal(disk.pendingBytes, 9);
+    await cargo.commitToClickhouseDB();
+    assert((await cargo.getStats()).lastSuccessfulCommitAt);
+  });
+
+  it("invalidates cached validation after file repair", async () => {
+    const offline = {
+      ...client,
+      async insert() {
+        throw Error("offline");
+      },
+    };
+    const cargo = new Cargo(
+      "users",
+      { pathToCargoFolder: folder },
+      offline as unknown as ClickHouseClient,
+    );
+    cargo.pushRow({ id: 1 });
+    cargo.flushSync();
+    await assert.rejects(cargo.commitToClickhouseDB(), /offline/);
+    const [name] = await fs.readdir(folder);
+    await fs.writeFile(path.join(folder, name), "{");
+    await cargo.commitToClickhouseDB();
+    assert.equal((await cargo.getStats()).rejectedFiles, 1);
+  });
+
+  it("checks configured UInt64 columns during enqueue and replay", async () => {
+    const cargo = new Cargo(
+      "users",
+      { pathToCargoFolder: folder, columns: ["id"], legacyColumns: ["id"], uint64Columns: ["id"] },
+      client as unknown as ClickHouseClient,
+    );
+    for (const invalid of [null, -1, "18446744073709551616", "", 1.1])
+      assert.throws(() => cargo.push(invalid));
+    assert.throws(() => cargo.pushRow({ nested: [NaN] }));
+    cargo.push(18446744073709551615n);
+    cargo.flushSync();
+    await fs.writeFile(cargo.pathToCargoFile, "[null]");
+    await cargo.rotateFile();
+    await cargo.commitToClickhouseDB();
+    assert.deepEqual(rows, [{ id: "18446744073709551615" }]);
+    assert.equal((await cargo.getStats()).rejectedFiles, 1);
+  });
+});
+
+it("shares the fallback on a failed version probe and retries later", async () => {
+  const { detectBadEscapeSupport } = await import("../cargo");
+  let calls = 0;
+  const client = {
+    async query() {
+      if (++calls === 1) throw Error("offline");
+      return { json: async () => [{ version: "24.12" }] };
+    },
+  } as unknown as ClickHouseClient;
+  assert.deepEqual(
+    await Promise.all([detectBadEscapeSupport(client), detectBadEscapeSupport(client)]),
+    [false, false],
+  );
+  assert.equal(await detectBadEscapeSupport(client), true);
+  assert.equal(calls, 2);
 });

@@ -9,7 +9,6 @@ import { createInterface } from "node:readline";
 import type { ClickHouseClient, InsertResult } from "@clickhouse/client";
 import debug from "debug";
 
-
 // Use fs.promises API for async file operations
 const fsAsync = fs.promises;
 
@@ -17,12 +16,12 @@ const fsAsync = fs.promises;
 const CLUSTER_WORKER_ID = cluster.isPrimary ? "nocluster" : String(cluster.worker!.id);
 const debuglog = debug(`chcargo:cargo@${CLUSTER_WORKER_ID}`);
 
-const FILENAME_PREFIX = "cargo_";            // prefix of every cargo cache file
-const EXTNAME_UNCOMMITTED = ".uncommitted";  // suffix of rotated files waiting to be uploaded
-const MIN_TIME = 1000;                       // lower bound (ms) for the maxTime option
-const MIN_ROWS = 100;                        // lower bound (rows) for the maxRows option
-const DEFAULT_COMMIT_INTERVAL = 5000;        // default interval (ms) between commit rounds
-const DEFAULT_MAX_INSET_PARTS = 100;         // default max number of files combined into one INSERT
+const FILENAME_PREFIX = "cargo_"; // prefix of every cargo cache file
+const EXTNAME_UNCOMMITTED = ".uncommitted"; // suffix of rotated files waiting to be uploaded
+const MIN_TIME = 1000; // lower bound (ms) for the maxTime option
+const MIN_ROWS = 100; // lower bound (rows) for the maxRows option
+const DEFAULT_COMMIT_INTERVAL = 5000; // default interval (ms) between commit rounds
+const DEFAULT_MAX_INSET_PARTS = 100; // default max number of files combined into one INSERT
 
 /** Monotonic counter that keeps rotation file names unique within this process. */
 let StaticCountWithinProcess = 0;
@@ -34,7 +33,7 @@ const CLICKHOUSE_SETTINGS_BASE = {
   input_format_allow_errors_num: "0",
   input_format_allow_errors_ratio: 0,
   input_format_skip_unknown_fields: 0 as const,
-  input_format_defaults_for_omitted_fields: 1 as const
+  input_format_defaults_for_omitted_fields: 1 as const,
 };
 
 /**
@@ -43,7 +42,7 @@ const CLICKHOUSE_SETTINGS_BASE = {
  * v24.4. Unparsable versions count as unsupported (conservative fallback).
  */
 export function supportsBadEscapeSetting(version: string): boolean {
-  const [major, minor] = version.split('.').map(Number);
+  const [major, minor] = version.split(".").map(Number);
   if (!Number.isFinite(major) || !Number.isFinite(minor)) {
     return false;
   }
@@ -58,7 +57,7 @@ function buildInsertSettings(supportsBadEscape: boolean) {
   if (supportsBadEscape) {
     return {
       ...CLICKHOUSE_SETTINGS_BASE,
-      input_format_json_throw_on_bad_escape_sequence: 0 as const
+      input_format_json_throw_on_bad_escape_sequence: 0 as const,
     };
   }
   return CLICKHOUSE_SETTINGS_BASE;
@@ -86,16 +85,18 @@ export async function detectBadEscapeSupport(client: ClickHouseClient): Promise<
 
   const probing = (async () => {
     const resultSet = await client.query({
-      query: 'SELECT version() AS version',
-      format: 'JSONEachRow'
+      query: "SELECT version() AS version",
+      format: "JSONEachRow",
     });
     const [{ version }] = await resultSet.json<{ version: string }>();
     const supported = supportsBadEscapeSetting(version);
-    debuglog(`[detectBadEscapeSupport] server version:${version}, badEscapeSetting:${supported ? 'supported' : 'unsupported'}`);
+    debuglog(
+      `[detectBadEscapeSupport] server version:${version}, badEscapeSetting:${supported ? "supported" : "unsupported"}`,
+    );
     return supported;
   })();
 
-  const safe = probing.catch(err => {
+  const safe = probing.catch((err) => {
     CLIENT_TO_BAD_ESCAPE_SUPPORT.delete(client);
     debuglog("Version probe failed", err);
     return false;
@@ -110,6 +111,8 @@ const NAMED_PENDING = ".pending.jsonl";
 export interface TableOptions {
   /** Keep the last named row per key in each in-memory flush batch. */
   dedupeKey?: string;
+  /** Validate non-nullable UInt64 fields when present. */
+  uint64Columns?: readonly string[];
   /** Names for current positional push() calls, in producer order. */
   columns?: readonly string[];
   /** Original column order of legacy files, if known. */
@@ -118,7 +121,12 @@ export interface TableOptions {
 
 function copyColumns(columns?: readonly string[]): readonly string[] | undefined {
   if (columns === undefined) return undefined;
-  assert(Array.isArray(columns) && columns.length && columns.every(c => typeof c === "string" && c.length), "expected non-empty column names");
+  assert(
+    Array.isArray(columns) &&
+      columns.length &&
+      columns.every((c) => typeof c === "string" && c.length),
+    "expected non-empty column names",
+  );
   assert(new Set(columns).size === columns.length, "duplicate column names");
   return Object.freeze([...columns]);
 }
@@ -130,11 +138,23 @@ function normalizeValue(value: unknown): unknown {
   }
   if (typeof value === "number") {
     assert(Number.isFinite(value), "Non-finite number");
-    assert(!Number.isInteger(value) || Number.isSafeInteger(value), "Unsafe integer, use bigint or string");
+    assert(
+      !Number.isInteger(value) || Number.isSafeInteger(value),
+      "Unsafe integer, use bigint or string",
+    );
   }
   if (typeof value === "boolean") return Number(value);
   if (typeof value === "bigint") return value.toString();
   return value;
+}
+
+// Check nested values as well. Date.toJSON normally masks an invalid date as null.
+function serialize(row: unknown): string {
+  return JSON.stringify(row, function (key, value) {
+    if (value === null && this[key] instanceof Date) throw new TypeError("Invalid Date");
+    if (typeof value === "number" || typeof value === "bigint") return normalizeValue(value);
+    return value;
+  });
 }
 
 type RowKey = string | number | symbol;
@@ -143,7 +163,9 @@ type RowKey = string | number | symbol;
 class RowBatch {
   count = 0;
   bytes = 0;
-  get size() { return this.byKey?.size ?? this.lines.length; }
+  get size() {
+    return this.byKey?.size ?? this.lines.length;
+  }
   private lines: string[] = [];
   private byKey?: Map<RowKey, string>;
 
@@ -151,7 +173,12 @@ class RowBatch {
     if (dedupe) this.byKey = new Map();
   }
 
-  add(line: string, key: string | number | undefined, rowsLeft: number, bytesLeft: number): boolean {
+  add(
+    line: string,
+    key: string | number | undefined,
+    rowsLeft: number,
+    bytesLeft: number,
+  ): boolean {
     const previous = key === undefined ? undefined : this.byKey?.get(key);
     const delta = Buffer.byteLength(line) + 1 - (previous ? Buffer.byteLength(previous) + 1 : 0);
     if ((!previous && rowsLeft < 1) || delta > bytesLeft) {
@@ -211,7 +238,11 @@ async function* readRows(files: string[], format: RowFormat) {
         } catch {
           throw new InvalidCargoRow(`Invalid JSON at ${file}:${number}`);
         }
-        if (row === null || typeof row !== "object" || Array.isArray(row) !== (format === "JSONCompactEachRow")) {
+        if (
+          row === null ||
+          typeof row !== "object" ||
+          Array.isArray(row) !== (format === "JSONCompactEachRow")
+        ) {
           throw new InvalidCargoRow(`Expected ${format} at ${file}:${number}`);
         }
         yield row;
@@ -226,9 +257,12 @@ async function* readRows(files: string[], format: RowFormat) {
 // Match server input-parser errors only. Transport errors, missing tables,
 // permission failures and other ambiguous errors must stay retryable.
 function isRowError(error: unknown): boolean {
-  return error instanceof Error && "code" in error &&
+  return (
+    error instanceof Error &&
+    "code" in error &&
     ["6", "7", "26", "27", "38", "41", "72", "117", "376"].includes(String(error.code)) &&
-    /(?:JSON(?:Compact)?EachRow|While executing \w*InputFormat)/i.test(error.message);
+    /(?:JSON(?:Compact)?EachRow|While executing \w*InputFormat)/i.test(error.message)
+  );
 }
 
 /** Constructor options of a Cargo. */
@@ -249,6 +283,8 @@ export interface CargoOptions extends TableOptions, BufferOptions {
   /** Min interval (ms) between two commit rounds to ClickHouse. Default 5000. */
   commitInterval?: number;
   /** Max number of rotation files combined into a single INSERT. Default 100. */
+  maxInsertParts?: number;
+  /** @deprecated Use maxInsertParts. */
   maxInsetParts?: number;
 }
 
@@ -264,13 +300,15 @@ export class Cargo {
   public readonly commitInterval: number;
   public readonly maxInsetParts: number;
   public readonly pathToCargoFolder: string;
-  /** Path of the active (non-rotated) cache file that in-memory rows are flushed into. */
+  /** Upgrade-only path for existing positional files. */
   public readonly pathToCargoFile: string;
   public readonly clickhouseClient: ClickHouseClient;
 
   readonly columns?: readonly string[];
+  readonly uint64Columns?: readonly string[];
   readonly legacyColumns?: readonly string[];
   private readonly legacyInsertColumns?: [string, ...string[]];
+  /** Upgrade-only path for existing named files. */
   readonly pathToNamedFile: string;
   readonly dedupeKey?: string;
   private namedRows: RowBatch;
@@ -279,6 +317,12 @@ export class Cargo {
   private lastFlushAt: number = Date.now();
   private nextCommit: number;
   private failures = 0;
+  private retryCursor = 0;
+  private lastSuccessfulCommitAt: Date | null = null;
+  private readonly validated = new Map<string, string>();
+  get maxInsertParts() {
+    return this.maxInsetParts;
+  }
   private deduplicated = 0;
   private readonly limits: BufferOptions;
   private uploading?: Promise<void>;
@@ -304,34 +348,54 @@ export class Cargo {
     this.tableName = tableName;
     this.maxTime = Math.max(parseInt(String(options.maxTime)) || MIN_TIME, MIN_TIME);
     this.maxRows = Math.max(parseInt(String(options.maxRows)) || MIN_ROWS, MIN_ROWS);
-    this.commitInterval = Math.max(parseInt(String(options.commitInterval)) || DEFAULT_COMMIT_INTERVAL, this.maxTime);
-    this.maxInsetParts = Math.max(parseInt(String(options.maxInsetParts)) || DEFAULT_MAX_INSET_PARTS, 1);
+    this.commitInterval = Math.max(
+      parseInt(String(options.commitInterval)) || DEFAULT_COMMIT_INTERVAL,
+      this.maxTime,
+    );
+    this.maxInsetParts = Math.max(
+      parseInt(String(options.maxInsertParts ?? options.maxInsetParts)) || DEFAULT_MAX_INSET_PARTS,
+      1,
+    );
 
     this.nextCommit = Date.now() + this.commitInterval;
     this.limits = { ...options };
     for (const limit of [options.maxBufferedRows, options.maxBufferedBytes]) {
-      assert(limit === undefined || (Number.isSafeInteger(limit) && limit > 0), "Expected positive buffer limit");
+      assert(
+        limit === undefined || (Number.isSafeInteger(limit) && limit > 0),
+        "Expected positive buffer limit",
+      );
     }
     // Configure paths and HTTP options
     assert(options.pathToCargoFolder, "missing required option: pathToCargoFolder");
     this.pathToCargoFolder = options.pathToCargoFolder;
     this.pathToCargoFile = path.join(this.pathToCargoFolder, FILENAME_PREFIX + this.tableName);
 
-    assert(options.dedupeKey === undefined || (typeof options.dedupeKey === "string" && options.dedupeKey.length > 0),
-      "dedupeKey must be a non-empty column name");
+    assert(
+      options.dedupeKey === undefined ||
+        (typeof options.dedupeKey === "string" && options.dedupeKey.length > 0),
+      "dedupeKey must be a non-empty column name",
+    );
     this.dedupeKey = options.dedupeKey;
     this.namedRows = new RowBatch(this.dedupeKey !== undefined);
     this.columns = copyColumns(options.columns);
+    this.uint64Columns = copyColumns(options.uint64Columns);
     this.legacyColumns = copyColumns(options.legacyColumns);
     if (this.legacyColumns) {
       // The JS client interpolates the column list directly into INSERT SQL.
-      const [first, ...rest] = this.legacyColumns.map(name => "`" + name.replace(/[\\`]/g, "\\$&") + "`");
+      const [first, ...rest] = this.legacyColumns.map(
+        (name) => "`" + name.replace(/[\\`]/g, "\\$&") + "`",
+      );
       this.legacyInsertColumns = [first, ...rest];
     }
-    this.pathToNamedFile = path.join(this.pathToCargoFolder, "cargo-v2_" + this.tableName + ".jsonl");
+    this.pathToNamedFile = path.join(
+      this.pathToCargoFolder,
+      "cargo-v2_" + this.tableName + ".jsonl",
+    );
     this.clickhouseClient = clickhouseClient;
 
-    debuglog(`[new Cargo] @tableName:${this.tableName}, @maxTime:${this.maxTime}, @maxRows:${this.maxRows}, @commitInterval:${this.commitInterval}, @pathToCargoFile:${this.pathToCargoFile}`);
+    debuglog(
+      `[new Cargo] @tableName:${this.tableName}, @maxTime:${this.maxTime}, @maxRows:${this.maxRows}, @commitInterval:${this.commitInterval}, @pathToCargoFile:${this.pathToCargoFile}`,
+    );
   }
 
   /**
@@ -349,67 +413,130 @@ export class Cargo {
       this.pushRow(Object.fromEntries(this.columns.map((name, i) => [name, args[i]])));
       return;
     }
-    assert(!this.legacyColumns, "Set columns for new positional writes when legacyColumns is configured");
-    this.enqueue(this.cachedRows, JSON.stringify(args.map(normalizeValue)));
+    assert(
+      !this.legacyColumns && !this.uint64Columns,
+      "Set columns for new positional writes when legacyColumns or uint64Columns is configured",
+    );
+    this.enqueue(this.cachedRows, serialize(args.map(normalizeValue)));
+  }
+
+  private validateIds(row: Record<string, unknown> | unknown[]) {
+    for (const name of this.uint64Columns ?? []) {
+      let value: unknown;
+      if (Array.isArray(row)) {
+        const index = this.legacyColumns?.indexOf(name) ?? -1;
+        if (index < 0 || index >= row.length) continue;
+        value = row[index];
+      } else {
+        if (!Object.prototype.hasOwnProperty.call(row, name)) continue;
+        value = row[name];
+      }
+      if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) continue;
+      if (
+        typeof value === "string" &&
+        /^\d{1,20}$/.test(value) &&
+        BigInt(value) <= 18446744073709551615n
+      )
+        continue;
+      throw new InvalidCargoRow("Invalid non-nullable UInt64 column " + name);
+    }
   }
 
   /** Queue a named JSONEachRow object without contacting ClickHouse. */
   pushRow(row: Record<string, unknown>): void {
     assert(!this.closed, "Cargo is closed");
-    assert(row && (Object.getPrototypeOf(row) === Object.prototype || Object.getPrototypeOf(row) === null),
-      "pushRow() expects a plain object");
+    assert(
+      row &&
+        (Object.getPrototypeOf(row) === Object.prototype || Object.getPrototypeOf(row) === null),
+      "pushRow() expects a plain object",
+    );
     const entries = Object.entries(row);
     assert(entries.length, "blank row can not be accepted");
-    const normalized = Object.fromEntries(entries.map(([name, value]) => {
-      assert(value !== undefined && typeof value !== "function" && typeof value !== "symbol", `invalid value for ${name}`);
-      return [name, normalizeValue(value)];
-    }));
-    const key: unknown = this.dedupeKey !== undefined && Object.prototype.hasOwnProperty.call(normalized, this.dedupeKey)
-      ? normalized[this.dedupeKey] : undefined;
+    const normalized = Object.fromEntries(
+      entries.map(([name, value]) => {
+        assert(
+          value !== undefined && typeof value !== "function" && typeof value !== "symbol",
+          `invalid value for ${name}`,
+        );
+        return [name, normalizeValue(value)];
+      }),
+    );
+    this.validateIds(normalized);
+    const key: unknown =
+      this.dedupeKey !== undefined &&
+      Object.prototype.hasOwnProperty.call(normalized, this.dedupeKey)
+        ? normalized[this.dedupeKey]
+        : undefined;
     const scalar = typeof key === "string" || (typeof key === "number" && Number.isFinite(key));
-    this.enqueue(this.namedRows, JSON.stringify(normalized), scalar ? key : undefined);
+    this.enqueue(this.namedRows, serialize(normalized), scalar ? key : undefined);
   }
 
   private usage() {
     return {
       rows: this.cachedRows.size + this.namedRows.size + (this.inFlight?.batch.size ?? 0),
-      bytes: this.cachedRows.bytes + this.namedRows.bytes + (this.inFlight?.batch.bytes ?? 0)
+      bytes: this.cachedRows.bytes + this.namedRows.bytes + (this.inFlight?.batch.bytes ?? 0),
     };
   }
 
   private enqueue(batch: RowBatch, line: string, key?: string | number) {
     const { rows, bytes } = this.usage();
-    if (batch.add(line, key, (this.limits.maxBufferedRows ?? Infinity) - rows,
-      (this.limits.maxBufferedBytes ?? Infinity) - bytes)) this.deduplicated++;
+    if (
+      batch.add(
+        line,
+        key,
+        (this.limits.maxBufferedRows ?? Infinity) - rows,
+        (this.limits.maxBufferedBytes ?? Infinity) - bytes,
+      )
+    )
+      this.deduplicated++;
   }
 
   private report(kind: "onFlushError" | "onCommitError", error: unknown) {
     const handler = this.limits[kind];
     if (!handler) return console.error("[clickhouse-cargo]", this.tableName, kind, error);
     try {
-      Promise.resolve(handler(error, this.tableName)).catch(err => console.error("Cargo notification failed", err));
-    } catch (err) { console.error("Cargo notification failed", err); }
+      Promise.resolve(handler(error, this.tableName)).catch((err) =>
+        console.error("Cargo notification failed", err),
+      );
+    } catch (err) {
+      console.error("Cargo notification failed", err);
+    }
   }
 
   private buffers() {
     return [
       { slot: "cachedRows", file: this.pathToCargoFile, dedupe: false },
-      { slot: "namedRows", file: this.pathToNamedFile, dedupe: this.dedupeKey !== undefined }
+      { slot: "namedRows", file: this.pathToNamedFile, dedupe: this.dedupeKey !== undefined },
     ] as const;
   }
 
   private destination(file: string): string {
     const named = file === this.pathToNamedFile;
     const stem = named ? file.slice(0, -6) : file;
-    const id = Date.now().toString(36) + "_" + (++StaticCountWithinProcess).toString().padStart(12,"0") + "-" + randomUUID();
-    return stem + "." + id + "." + CLUSTER_WORKER_ID + (named ? NAMED_PENDING : EXTNAME_UNCOMMITTED);
+    const id =
+      Date.now().toString(36) +
+      "_" +
+      (++StaticCountWithinProcess).toString().padStart(12, "0") +
+      "-" +
+      randomUUID();
+    return (
+      stem + "." + id + "." + CLUSTER_WORKER_ID + (named ? NAMED_PENDING : EXTNAME_UNCOMMITTED)
+    );
   }
 
   async flushToFile(forced = false): Promise<void> {
     while (this.pendingFlush) await this.pendingFlush;
     const count = this.cachedRows.count + this.namedRows.count;
-    if (!count || (!forced && count < this.maxRows && Date.now() < this.lastFlushAt + this.maxTime)) return;
-    this.pendingFlush = this.persist().catch(error => { this.report("onFlushError", error); throw error; }).finally(() => { this.pendingFlush = undefined; });
+    if (!count || (!forced && count < this.maxRows && Date.now() < this.lastFlushAt + this.maxTime))
+      return;
+    this.pendingFlush = this.persist()
+      .catch((error) => {
+        this.report("onFlushError", error);
+        throw error;
+      })
+      .finally(() => {
+        this.pendingFlush = undefined;
+      });
     return this.pendingFlush;
   }
 
@@ -456,14 +583,20 @@ export class Cargo {
 
   async close(): Promise<void> {
     this.closed = true;
-    await this.flushToFile(true);
-    await this.uploading;
+    try {
+      await this.flushToFile(true);
+    } finally {
+      await this.uploading;
+    }
     await this.pendingCommit;
   }
 
   private formatOf(file: string): RowFormat {
     file = originalName(file);
-    return path.basename(file) === path.basename(this.pathToNamedFile) || file.endsWith(NAMED_PENDING) ? "JSONEachRow" : "JSONCompactEachRow";
+    return path.basename(file) === path.basename(this.pathToNamedFile) ||
+      file.endsWith(NAMED_PENDING)
+      ? "JSONEachRow"
+      : "JSONCompactEachRow";
   }
 
   private async insertFiles(files: string[], format: RowFormat): Promise<InsertResult> {
@@ -475,7 +608,7 @@ export class Cargo {
         columns: format === "JSONCompactEachRow" ? this.legacyInsertColumns : undefined,
         format,
         values,
-        clickhouse_settings: buildInsertSettings(supported)
+        clickhouse_settings: buildInsertSettings(supported),
       });
     } finally {
       values.destroy();
@@ -489,6 +622,7 @@ export class Cargo {
   private async quarantine(file: string, reason: unknown): Promise<void> {
     const rejected = originalName(file) + ".rejected";
     await fsAsync.rename(file, rejected);
+    this.validated.delete(originalName(file));
     console.error(`[clickhouse-cargo] Preserved ${rejected} for repair:`, reason);
   }
 
@@ -506,17 +640,30 @@ export class Cargo {
       await this.commitBatch(files.slice(middle), format);
       return;
     }
-    for (const file of files) await fsAsync.unlink(file);
+    this.lastSuccessfulCommitAt = new Date();
+    for (const file of files) {
+      await fsAsync.unlink(file);
+      this.validated.delete(originalName(file));
+    }
   }
 
   async uploadLocalUncommitsToClickhouse(files: string[]): Promise<void> {
     for (const format of ["JSONCompactEachRow", "JSONEachRow"] as const) {
       const ready: string[] = [];
-      for (const file of files.filter(f => this.formatOf(f) === format)) {
+      for (const file of files.filter((f) => this.formatOf(f) === format)) {
         // Validate before starting the HTTP request: a malformed local row
         // must never turn into a partial upload or an unhandled stream error.
         try {
-          for await (const _row of readRows([file], format)) { /* validate each line */ }
+          // Cache metadata only. A repaired or replaced file must be validated again.
+          const key = originalName(file);
+          const st = await fsAsync.stat(file, { bigint: true });
+          const identity = [st.dev, st.ino, st.size, st.mtimeNs, format].join("/");
+          if (this.validated.get(key) !== identity) {
+            for await (const row of readRows([file], format)) this.validateIds(row);
+            if (this.validated.size >= 1024)
+              this.validated.delete(this.validated.keys().next().value!);
+            this.validated.set(key, identity);
+          }
           ready.push(file);
         } catch (error) {
           if (!(error instanceof InvalidCargoRow)) throw error;
@@ -530,9 +677,15 @@ export class Cargo {
   /** Disk progress never waits for ClickHouse. Each table has at most one upload in flight. */
   async exam(): Promise<void> {
     if (this.closed) return;
-    try { await this.flushToFile(); } catch { /* retained and reported */ }
+    try {
+      await this.flushToFile();
+    } catch {
+      /* retained and reported */
+    }
     if (this.closed || this.uploading || Date.now() < this.nextCommit) return;
-    this.uploading = this.uploadRound().finally(() => { this.uploading = undefined; });
+    this.uploading = this.uploadRound().finally(() => {
+      this.uploading = undefined;
+    });
   }
 
   private async uploadRound() {
@@ -589,29 +742,84 @@ export class Cargo {
    */
   commitToClickhouseDB(): Promise<void> {
     if (!this.pendingCommit) {
-      this.pendingCommit = this.commitRotations().finally(() => { this.pendingCommit = undefined; });
+      this.pendingCommit = this.commitRotations().finally(() => {
+        this.pendingCommit = undefined;
+      });
     }
     return this.pendingCommit;
   }
 
+  private rotationId(name: string): string {
+    const legacy = FILENAME_PREFIX + this.tableName + ".";
+    const named = "cargo-v2_" + this.tableName + ".";
+    let id = "";
+    if (name.startsWith(legacy) && name.endsWith(EXTNAME_UNCOMMITTED))
+      id = name.slice(legacy.length, -EXTNAME_UNCOMMITTED.length);
+    if (name.startsWith(named) && name.endsWith(NAMED_PENDING))
+      id = name.slice(named.length, -NAMED_PENDING.length);
+    return /^[a-z0-9]+_[^.]+\.[^.]+$/i.test(id) ? id : "";
+  }
+
+  /** Files are shared by workers. Memory and operation counters are process-local. */
+  async getStats() {
+    let pendingFiles = 0,
+      pendingBytes = 0,
+      rejectedFiles = 0,
+      uploadingFiles = 0;
+    let oldest = Infinity;
+    for (const name of await fsAsync.readdir(this.pathToCargoFolder)) {
+      const rejected = name.endsWith(".rejected");
+      const pending = originalName(
+        name.replace(/\.rejected$/, "").replace(/\.writing\.\d+\.\d+$/, ""),
+      );
+      if (!this.rotationId(pending)) continue;
+      if (rejected) {
+        rejectedFiles++;
+        continue;
+      }
+      if (pending !== name) {
+        if (originalName(name) !== name) uploadingFiles++;
+        continue;
+      }
+      try {
+        const st = await fsAsync.stat(path.join(this.pathToCargoFolder, name));
+        pendingFiles++;
+        pendingBytes += st.size;
+        oldest = Math.min(oldest, st.mtimeMs);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+    }
+    const { rows, bytes } = this.usage();
+    return {
+      tableName: this.tableName,
+      bufferedRows: rows,
+      bufferedBytes: bytes,
+      deduplicatedRows: this.deduplicated,
+      pendingFiles,
+      pendingBytes,
+      rejectedFiles,
+      uploadingFiles,
+      oldestPendingAgeSeconds: Math.max(0, Math.floor((Date.now() - oldest) / 1000)),
+      consecutiveFailures: this.failures,
+      lastSuccessfulCommitAt: this.lastSuccessfulCommitAt?.toISOString() ?? null,
+    };
+  }
+
   private async commitRotations(): Promise<void> {
     let filenames = await fsAsync.readdir(this.pathToCargoFolder);
-    const legacyPrefix = FILENAME_PREFIX + this.tableName + ".";
-    const namedPrefix = "cargo-v2_" + this.tableName + ".";
-    function rotationId(name: string): string {
-      if (name.startsWith(legacyPrefix) && name.endsWith(EXTNAME_UNCOMMITTED))
-        return name.slice(legacyPrefix.length, -EXTNAME_UNCOMMITTED.length);
-      if (name.startsWith(namedPrefix) && name.endsWith(NAMED_PENDING))
-        return name.slice(namedPrefix.length, -NAMED_PENDING.length);
-      return "";
-    }
     // A process may have died between close and rename. Never read live writers.
     for (const name of filenames) {
-      const match = /^(.*)\.writing\.(\d+)\.(\d+)$/.exec(name)
-        ?? /^(.*)\.uploading\.(\d+)\.[a-f0-9-]+$/.exec(name);
-      if (!match || !/^[a-z0-9]+_[^.]+\.[^.]+$/i.test(rotationId(match[1]))) continue;
-      try { process.kill(Number(match[2]), 0); continue; }
-      catch (err) { if ((err as NodeJS.ErrnoException).code !== "ESRCH") continue; }
+      const match =
+        /^(.*)\.writing\.(\d+)\.(\d+)$/.exec(name) ??
+        /^(.*)\.uploading\.(\d+)\.[a-f0-9-]+$/.exec(name);
+      if (!match || !this.rotationId(match[1])) continue;
+      try {
+        process.kill(Number(match[2]), 0);
+        continue;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ESRCH") continue;
+      }
       const file = path.join(this.pathToCargoFolder, name);
       try {
         if (match[3] && (await fsAsync.stat(file)).size !== Number(match[3])) {
@@ -620,17 +828,27 @@ export class Cargo {
           await fsAsync.rename(file, path.join(this.pathToCargoFolder, match[1]));
           filenames.push(match[1]);
         }
-      } catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
     }
-    filenames = filenames.filter(name => /^[a-z0-9]+_[^.]+\.[^.]+$/i.test(rotationId(name)));
-    // Drain the oldest files first, even when new rotations keep arriving.
-    filenames.sort((a, b) => parseInt(rotationId(a), 36) - parseInt(rotationId(b), 36) || rotationId(a).localeCompare(rotationId(b)));
+    filenames = filenames
+      .map((name) => ({ name, id: this.rotationId(name) }))
+      .filter((f) => f.id)
+      .sort((a, b) => parseInt(a.id, 36) - parseInt(b.id, 36) || a.id.localeCompare(b.id))
+      .map((f) => f.name);
 
-    // Truncate filenames if too long
-    filenames = filenames.slice(0, this.maxInsetParts);
+    // If an unclassified persistent error blocks a batch, probe one file at
+    // a time, cycling through the backlog without discarding any suspect file.
+    if (this.failures >= 2 && filenames.length > 1) {
+      const index = this.retryCursor++ % filenames.length;
+      filenames = [filenames[index]];
+    } else {
+      filenames = filenames.slice(0, this.maxInsetParts);
+    }
 
     // Add full file paths
-    filenames = filenames.map(item => path.join(this.pathToCargoFolder, item));
+    filenames = filenames.map((item) => path.join(this.pathToCargoFolder, item));
 
     // POSIX rename is the exclusive claim. A competing worker sees ENOENT.
     const claimed: string[] = [];
@@ -645,13 +863,20 @@ export class Cargo {
         }
       }
       await this.uploadLocalUncommitsToClickhouse(claimed);
-    } finally {
+    } catch (error) {
       // Successful and quarantined files have already left the claimed set.
-      const releases = await Promise.allSettled(claimed.map(async file => {
-        try { await fsAsync.rename(file, originalName(file)); }
-        catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
-      }));
-      for (const release of releases) if (release.status === "rejected") throw release.reason;
+      const releases = await Promise.allSettled(
+        claimed.map(async (file) => {
+          try {
+            await fsAsync.rename(file, originalName(file));
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+          }
+        }),
+      );
+      for (const release of releases)
+        if (release.status === "rejected") this.report("onCommitError", release.reason);
+      throw error;
     }
   }
 }

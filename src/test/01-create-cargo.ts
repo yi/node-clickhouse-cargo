@@ -37,9 +37,6 @@ describe("init clickhouse_cargo", () => {
     //console.log(cargo0);
     assert(cargo0);
     assert(cargo0.tableName === QUERY, "bad cargo0.tableName");
-    //assert(cargo0.maxTime === INIT_OPTION.maxTime, `bad cargo0.maxTime:${cargo0.maxTime} => ${INIT_OPTION.maxTime}`);
-    //assert(cargo0.maxRows === INIT_OPTION.maxRows, 'bad cargo0.maxRows');
-    //assert(cargo0.commitInterval === INIT_OPTION.commitInterval, 'bad cargo0.commitInterval');
     done();
   });
 

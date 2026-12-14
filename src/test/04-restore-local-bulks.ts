@@ -77,7 +77,7 @@ const TOTAL_ROWS = NUM_OF_LINE * NUM_OF_FILES;
       }
     }
     await theCargo!.commitToClickhouseDB();
-    await theCargo!.commitToClickhouseDB(); // wait file stream flush
+    await theCargo!.commitToClickhouseDB();
   });
 
   it("local bulks should be commit to ClickHouse", async function () {

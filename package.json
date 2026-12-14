@@ -1,12 +1,28 @@
 {
   "name": "clickhouse-cargo",
   "version": "5.2.0",
-  "description": "Accumulates insert queries and commit them to clickhouse in batch jobs with retries on failure. \u8fd9\u4e2a\u6a21\u5757\u5c06\u5411 Clickhouse \u6570\u636e\u5e93\u7684\u9ad8\u9891\u5199\u5165\u6539\u4e3a\u4f4e\u9891\u7684\u6279\u91cf\u63d2\u5165\u3002",
-  "main": "lib/index.js",
-  "types": "lib/index.d.ts",
+  "description": "Accumulates insert queries and commit them to clickhouse in batch jobs with retries on failure. 这个模块将向 Clickhouse 数据库的高频写入改为低频的批量插入。",
+  "keywords": [
+    "clickhouse",
+    "database",
+    "db",
+    "performance"
+  ],
+  "homepage": "https://github.com/yi/node-clickhouse-cargo#readme",
+  "bugs": {
+    "url": "https://github.com/yi/node-clickhouse-cargo/issues"
+  },
+  "license": "ISC",
+  "author": "Yi",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yi/node-clickhouse-cargo.git"
+  },
   "files": [
     "lib"
   ],
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
   "scripts": {
     "format": "oxfmt .",
     "format:check": "oxfmt --check .",
@@ -25,45 +41,23 @@
     "test05": "npm run build && node scripts/run-tests.cjs 05",
     "test": "npm run build && node scripts/run-tests.cjs"
   },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/yi/node-clickhouse-cargo.git"
+  "dependencies": {
+    "@clickhouse/client": "^1.25.0",
+    "debug": "^4.4.3"
   },
-  "engines": {
-    "node": ">=18"
-  },
-  "keywords": [
-    "clickhouse",
-    "performance",
-    "database",
-    "db"
-  ],
-  "author": "Yi",
-  "license": "ISC",
-  "bugs": {
-    "url": "https://github.com/yi/node-clickhouse-cargo/issues"
-  },
-  "homepage": "https://github.com/yi/node-clickhouse-cargo#readme",
   "devDependencies": {
     "@types/debug": "^4.1.13",
     "@types/lodash": "^4.17.27",
-    "@types/merge2": "^1.4.4",
     "@types/mocha": "^10.0.10",
     "@types/node": "^26.6.6",
-    "@types/split2": "^4.2.3",
-    "oxfmt": "^0.79.0",
-    "oxlint": "^1.94.0",
     "lodash": "^4.18.1",
-    "mkdirp": "^3.0.1",
     "mocha": "^12.0.3",
     "nyc": "^18.0.0",
-    "rimraf": "^6.1.4",
+    "oxfmt": "^0.79.0",
+    "oxlint": "^1.94.0",
     "typescript": "^7.0.2"
   },
-  "dependencies": {
-    "@clickhouse/client": "^1.25.0",
-    "debug": "^4.4.3",
-    "merge2": "^1.4.1",
-    "split2": "^4.2.0"
+  "engines": {
+    "node": ">=18"
   }
 }
