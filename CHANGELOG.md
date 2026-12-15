@@ -1,9 +1,12 @@
-# Unreleased
+2026/12/15 Version: 6.0.0
+===
 
 - Each flush publishes immutable files. Workers claim files by rename and recover abandoned writes and uploads. Stop old workers before sharing a queue with this version.
 - Added named JSONL, legacy replay, per-flush deduplication, optional UInt64 checks, buffer limits, error callbacks, retry backoff, queue statistics and asynchronous shutdown.
 - Failed asynchronous flushes reject and retain the batch. Positional writes require current column names when historical mappings or UInt64 checks are configured.
-- Tests use temporary directories. Set `CARGO_TEST_URL` to include database tests.
+- Every INSERT now sends `async_insert=0` explicitly: cargo batches rows locally, and this per-request setting overrides servers whose user profile enables async insertion. Quarantining of malformed rows also recognizes the `WaitForAsyncInsert` error context such servers wrap parse errors in.
+- `close()` awaits the in-flight startup version probe before tearing down the connection pool, so a fast shutdown (e.g. a short-lived script or test) no longer kills the probe's query with a spurious `ECONNRESET`.
+- Tests use temporary directories. Suites 01-06 read their connection from `CLICKHOUSE_CARGO_PROFILE`; suites 07-09 run offline.
 
 2026/11/17 Version: 5.2.0
 ===

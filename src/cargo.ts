@@ -28,7 +28,12 @@ let StaticCountWithinProcess = 0;
 
 // A successful INSERT acknowledges the entire file. Never allow bad rows
 // or unknown object fields to be silently discarded by the server.
+// async_insert stays off on purpose: cargo already batches rows locally into
+// low-frequency bulk INSERTs, and this per-request setting overrides servers
+// whose user profile enables async_insert (it would wrap parse errors in the
+// WaitForAsyncInsert context and blur error handling).
 const CLICKHOUSE_SETTINGS_BASE = {
+  async_insert: 0 as const,
   wait_end_of_query: 1 as const,
   input_format_allow_errors_num: "0",
   input_format_allow_errors_ratio: 0,
@@ -256,12 +261,17 @@ async function* readRows(files: string[], format: RowFormat) {
 
 // Match server input-parser errors only. Transport errors, missing tables,
 // permission failures and other ambiguous errors must stay retryable.
+// Servers with async_insert=1 + wait_for_async_insert=1 report the same parse
+// errors through the "While executing WaitForAsyncInsert" context instead of
+// the input-format one, so both contexts are recognized.
 function isRowError(error: unknown): boolean {
   return (
     error instanceof Error &&
     "code" in error &&
     ["6", "7", "26", "27", "38", "41", "72", "117", "376"].includes(String(error.code)) &&
-    /(?:JSON(?:Compact)?EachRow|While executing \w*InputFormat)/i.test(error.message)
+    /(?:JSON(?:Compact)?EachRow|While executing \w*(?:InputFormat|AsyncInsert))/i.test(
+      error.message,
+    )
   );
 }
 

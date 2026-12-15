@@ -1,6 +1,6 @@
 {
   "name": "clickhouse-cargo",
-  "version": "5.2.0",
+  "version": "6.0.0",
   "description": "Accumulates insert queries and commit them to clickhouse in batch jobs with retries on failure. 这个模块将向 Clickhouse 数据库的高频写入改为低频的批量插入。",
   "keywords": [
     "clickhouse",
@@ -34,12 +34,16 @@
     "build": "tsc",
     "prepublishOnly": "npm run build",
     "chk-ck-files": "npm run build && node ./lib/scripts/exam_cargo_files.js",
-    "test01": "npm run build && node scripts/run-tests.cjs 01",
-    "test02": "npm run build && node scripts/run-tests.cjs 02",
-    "test03": "npm run build && node scripts/run-tests.cjs 03",
-    "test04": "npm run build && node scripts/run-tests.cjs 04",
-    "test05": "npm run build && node scripts/run-tests.cjs 05",
-    "test": "npm run build && node scripts/run-tests.cjs"
+    "test01": "export DEBUG=chcargo*; npm run build && CLICKHOUSE_CARGO_PROFILE=chcargo-test node scripts/run-tests.cjs 01",
+    "test02": "export DEBUG=chcargo*; npm run build && CLICKHOUSE_CARGO_PROFILE=chcargo-test node scripts/run-tests.cjs 02",
+    "test03": "export DEBUG=chcargo*; npm run build && CLICKHOUSE_CARGO_PROFILE=chcargo-test node scripts/run-tests.cjs 03",
+    "test04": "export DEBUG=chcargo*; npm run build && CLICKHOUSE_CARGO_PROFILE=chcargo-test node scripts/run-tests.cjs 04",
+    "test05": "export DEBUG=chcargo*; npm run build && CLICKHOUSE_CARGO_PROFILE=chcargo-test node scripts/run-tests.cjs 05",
+    "test06": "export DEBUG=chcargo*; npm run build && CLICKHOUSE_CARGO_PROFILE=chcargo-test node scripts/run-tests.cjs 06",
+    "test07": "export DEBUG=chcargo*; npm run build && CLICKHOUSE_CARGO_PROFILE=chcargo-test node scripts/run-tests.cjs 07",
+    "test08": "export DEBUG=chcargo*; npm run build && CLICKHOUSE_CARGO_PROFILE=chcargo-test node scripts/run-tests.cjs 08",
+    "test09": "export DEBUG=chcargo*; npm run build && CLICKHOUSE_CARGO_PROFILE=chcargo-test node scripts/run-tests.cjs 09",
+    "test": "export DISABLED_DEBUG=chcargo*; npm run build && CLICKHOUSE_CARGO_PROFILE=playground node scripts/run-tests.cjs"
   },
   "dependencies": {
     "@clickhouse/client": "^1.25.0",

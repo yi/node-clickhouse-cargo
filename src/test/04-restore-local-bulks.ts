@@ -1,6 +1,5 @@
-import { init, close } from "../";
+import { close } from "../";
 import { randomUUID } from "node:crypto";
-import os from "node:os";
 import { createCargo, getClickhouseClient } from "../";
 import debug from "debug";
 import assert from "assert";
@@ -10,12 +9,8 @@ import type { Cargo } from "../cargo";
 
 const debuglog = debug("chcargo:test:04");
 
-const folder = fs.mkdtempSync(path.join(os.tmpdir(), "cargo-unit-"));
-init({
-  url: process.env.CARGO_TEST_URL || "http://127.0.0.1:1",
-  pathToCargoFolder: folder,
-  commitInterval: 60000,
-});
+// Relies on the auto-init from CLICKHOUSE_CARGO_PROFILE.
+let folder: string;
 const TABLE_NAME = "default.cargo_" + randomUUID().replace(/-/g, "");
 
 let STATEMENT_CREATE_TABLE = `CREATE TABLE IF NOT EXISTS ${TABLE_NAME}
@@ -38,68 +33,76 @@ const NUM_OF_LINE = 339;
 const NUM_OF_FILES = 111;
 const TOTAL_ROWS = NUM_OF_LINE * NUM_OF_FILES;
 
-(process.env.CARGO_TEST_URL ? describe : describe.skip)("restore-local-rotations", function () {
-  this.timeout(200000);
+(process.env.CLICKHOUSE_CARGO_PROFILE ? describe : describe.skip)(
+  "restore-local-rotations",
+  function () {
+    this.timeout(200000);
 
-  let theCargo: Cargo | null = null;
+    let theCargo: Cargo | null = null;
 
-  before(async function () {
-    assert(process.env.CARGO_TEST_URL);
-    // clean up clickhouse table
-    const client = getClickhouseClient()!;
-    await client.exec({
-      query: STATEMENT_DROP_TABLE,
+    before(async function () {
+      assert(process.env.CLICKHOUSE_CARGO_PROFILE);
+      // clean up clickhouse table
+      const client = getClickhouseClient()!;
+      await client.exec({
+        query: STATEMENT_DROP_TABLE,
+      });
+      await client.exec({
+        query: STATEMENT_CREATE_TABLE,
+      });
+      theCargo = createCargo(TABLE_NAME);
+      folder = theCargo.pathToCargoFolder;
     });
-    await client.exec({
-      query: STATEMENT_CREATE_TABLE,
-    });
-    theCargo = createCargo(TABLE_NAME);
-  });
 
-  it("prepare local rotations", async function () {
-    for (let j = 0; j < NUM_OF_FILES; j++) {
-      try {
-        const theFilepath = path.join(
-          folder,
-          `cargo_${TABLE_NAME}.${(Date.now() + j).toString(36)}_unittest.nocluster.uncommitted`,
-        );
-        debuglog(`[prepare ${j}] theFilepath:`, theFilepath);
+    it("prepare local rotations", async function () {
+      for (let j = 0; j < NUM_OF_FILES; j++) {
+        try {
+          const theFilepath = path.join(
+            folder,
+            `cargo_${TABLE_NAME}.${(Date.now() + j).toString(36)}_unittest.nocluster.uncommitted`,
+          );
+          debuglog(`[prepare ${j}] theFilepath:`, theFilepath);
 
-        let content = "";
-        for (let i = 0; i < NUM_OF_LINE; i++) {
-          const arr = [Math.round((Date.now() + j) / 1000), j * NUM_OF_LINE + i, columnValueString];
-          content += JSON.stringify(arr) + "\n";
+          let content = "";
+          for (let i = 0; i < NUM_OF_LINE; i++) {
+            const arr = [
+              Math.round((Date.now() + j) / 1000),
+              j * NUM_OF_LINE + i,
+              columnValueString,
+            ];
+            content += JSON.stringify(arr) + "\n";
+          }
+          content = content.substr(0, content.length - 1);
+          fs.writeFileSync(theFilepath, content);
+        } catch (err) {
+          console.log("failed error:", err);
         }
-        content = content.substr(0, content.length - 1);
-        fs.writeFileSync(theFilepath, content);
-      } catch (err) {
-        console.log("failed error:", err);
       }
-    }
-    await theCargo!.commitToClickhouseDB();
-    await theCargo!.commitToClickhouseDB();
-  });
-
-  it("local bulks should be commit to ClickHouse", async function () {
-    const client = getClickhouseClient()!;
-    const resultSet = await client.query({
-      query: STATEMENT_SELECT,
-      format: "JSON",
+      await theCargo!.commitToClickhouseDB();
+      await theCargo!.commitToClickhouseDB();
     });
-    const result = await resultSet.json<{ step: number }>();
-    const { data } = result;
 
-    debuglog(`[read db] data length:${data.length}`);
-    assert(
-      data.length === TOTAL_ROWS,
-      `unmatching row length local:${TOTAL_ROWS}, remote:${data.length}`,
-    );
+    it("local bulks should be commit to ClickHouse", async function () {
+      const client = getClickhouseClient()!;
+      const resultSet = await client.query({
+        query: STATEMENT_SELECT,
+        format: "JSON",
+      });
+      const result = await resultSet.json<{ step: number }>();
+      const { data } = result;
 
-    for (let i = 0; i < TOTAL_ROWS; i++) {
-      assert(data[i].step === i, `unmatching field ${JSON.stringify(data[i])} `);
-    }
-  });
-});
+      debuglog(`[read db] data length:${data.length}`);
+      assert(
+        data.length === TOTAL_ROWS,
+        `unmatching row length local:${TOTAL_ROWS}, remote:${data.length}`,
+      );
+
+      for (let i = 0; i < TOTAL_ROWS; i++) {
+        assert(data[i].step === i, `unmatching field ${JSON.stringify(data[i])} `);
+      }
+    });
+  },
+);
 
 after(async () => {
   await getClickhouseClient()!.command({ query: STATEMENT_DROP_TABLE });
@@ -107,5 +110,4 @@ after(async () => {
 
 after(async () => {
   await close();
-  fs.rmSync(folder, { recursive: true, force: true });
 });

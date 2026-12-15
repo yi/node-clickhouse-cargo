@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import debug from "debug";
 import type { ClickHouseClient } from "@clickhouse/client";
 import { Cargo } from "../cargo";
 import { setTimeout as sleep } from "node:timers/promises";
+
+const debuglog = debug("chcargo:test:09");
 
 describe("reliability", function () {
   this.timeout(6000);
@@ -18,6 +21,21 @@ describe("reliability", function () {
       for await (const row of values) rows.push(row);
     },
   };
+
+  /** Print every file in the cargo folder with its content, so the persisted
+   * JSONL / legacy rows can be inspected in the test log. */
+  async function dumpFolder(when: string) {
+    const names = (await fs.readdir(folder)).sort();
+    if (!names.length) {
+      debuglog(`[${when}] folder is empty`);
+      return;
+    }
+    for (const name of names) {
+      const content = await fs.readFile(path.join(folder, name), "utf8");
+      debuglog(`[${when}] ${name} >>>\n${content}`);
+    }
+  }
+
   beforeEach(async () => {
     folder = await fs.mkdtemp(path.join(os.tmpdir(), "cargo-reliability-"));
     rows.length = 0;
@@ -38,6 +56,7 @@ describe("reliability", function () {
     await pending;
     cargo.pushRow({ id: "b" });
     await cargo.flushToFile(true);
+    await dumpFolder("buffered rows flushed within limits");
     await cargo.commitToClickhouseDB();
     assert.deepEqual(rows, [{ id: "abc", x: 2 }, { id: "b" }]);
   });
@@ -55,8 +74,10 @@ describe("reliability", function () {
     await fs.writeFile(base + "b_1.1.pending.jsonl.writing.2147483647.9", data);
     await fs.writeFile(base + "c_1.1.pending.jsonl.uploading.2147483647.abc", data);
     await fs.writeFile(base + "d_1.1.pending.jsonl.writing.2147483647.9", "{");
+    await dumpFolder("abandoned writes before recovery");
     await cargo.commitToClickhouseDB();
     assert.equal(rows.length, 2);
+    await dumpFolder("live temp kept, dead recovered, broken rejected");
     assert.equal(await fs.readFile(live, "utf8"), data);
     assert.equal((await fs.readdir(folder)).filter((n) => n.endsWith(".rejected")).length, 1);
   });
@@ -79,6 +100,7 @@ describe("reliability", function () {
     assert(notified);
     await fs.mkdir(folder);
     await cargo.flushToFile(true);
+    await dumpFolder("batch retained after disk error, flushed again");
     await cargo.commitToClickhouseDB();
     assert.deepEqual(rows, [{ id: 2 }]);
   });
@@ -120,12 +142,14 @@ describe("reliability", function () {
     await started;
     for (let i = 0; i < 100; i++) cargo.pushRow({ id: i });
     await cargo.exam();
+    await dumpFolder("flushing continued while insert stalled");
     assert.equal((await fs.readdir(folder)).length, 2);
     release();
     for (let i = 0; i < 100 && !errors; i++) await sleep(10);
     assert.equal(errors, 1);
     await cargo.exam();
     await cargo.close();
+    await dumpFolder("after backoff, batch retained for retry");
     assert.equal(attempts, 1);
     assert((await fs.readdir(folder)).every((n) => n.endsWith(".pending.jsonl")));
   });
@@ -147,6 +171,7 @@ describe("reliability", function () {
     const disk = await cargo.getStats();
     assert.equal(disk.pendingFiles, 1);
     assert.equal(disk.pendingBytes, 9);
+    await dumpFolder("this table's file vs other table's file");
     await cargo.commitToClickhouseDB();
     assert((await cargo.getStats()).lastSuccessfulCommitAt);
   });
@@ -168,6 +193,7 @@ describe("reliability", function () {
     await assert.rejects(cargo.commitToClickhouseDB(), /offline/);
     const [name] = await fs.readdir(folder);
     await fs.writeFile(path.join(folder, name), "{");
+    await dumpFolder("repaired file must be re-validated");
     await cargo.commitToClickhouseDB();
     assert.equal((await cargo.getStats()).rejectedFiles, 1);
   });
@@ -185,9 +211,11 @@ describe("reliability", function () {
     cargo.flushSync();
     await fs.writeFile(cargo.pathToCargoFile, "[null]");
     await cargo.rotateFile();
+    await dumpFolder("valid named row vs legacy array with null id");
     await cargo.commitToClickhouseDB();
     assert.deepEqual(rows, [{ id: "18446744073709551615" }]);
     assert.equal((await cargo.getStats()).rejectedFiles, 1);
+    await dumpFolder("legacy array with null id rejected, named row gone");
   });
 });
 

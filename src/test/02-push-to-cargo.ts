@@ -1,6 +1,5 @@
-import { init, close } from "../";
+import { close } from "../";
 import { randomUUID } from "node:crypto";
-import os from "node:os";
 import { createCargo } from "../";
 import debug from "debug";
 import assert from "assert";
@@ -12,12 +11,9 @@ import type { Cargo } from "../cargo";
 
 const debuglog = debug("chcargo:test:02");
 
-const folder = fs.mkdtempSync(path.join(os.tmpdir(), "cargo-unit-"));
-init({
-  url: process.env.CARGO_TEST_URL || "http://127.0.0.1:1",
-  pathToCargoFolder: folder,
-  commitInterval: 60000,
-});
+// Relies on the auto-init from CLICKHOUSE_CARGO_PROFILE. No table is created
+// on the server: pending files survive the exam rounds' failed commit
+// attempts, which keeps the file assertions below deterministic.
 const TABLE_NAME = "default.cargo_" + randomUUID().replace(/-/g, ""); // Changed from cargo_test.unittest02 to use default database
 const NUM_OF_LINE = 429; // NOTE: bulk flushs every 100 lines
 
@@ -98,13 +94,12 @@ describe("push log to cargo and flush automatically", function () {
 
 function pending(c: Cargo) {
   const name = fs
-    .readdirSync(folder)
+    .readdirSync(c.pathToCargoFolder)
     .find((f) => f.startsWith("cargo_" + c.tableName + ".") && f.endsWith(".uncommitted"));
   assert(name);
-  return path.join(folder, name);
+  return path.join(c.pathToCargoFolder, name);
 }
 
 after(async () => {
   await close();
-  fs.rmSync(folder, { recursive: true, force: true });
 });

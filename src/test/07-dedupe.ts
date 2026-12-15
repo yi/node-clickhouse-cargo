@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import debug from "debug";
 import { createClient } from "@clickhouse/client";
 import { Cargo } from "../cargo";
+
+const debuglog = debug("chcargo:test:07");
 
 describe("dedupeKey before JSONL persistence", () => {
   const client = createClient();
@@ -15,6 +18,20 @@ describe("dedupeKey before JSONL persistence", () => {
     return (await Promise.all(names.map((n) => fs.readFile(path.join(folder, n), "utf8")))).join(
       "",
     );
+  }
+
+  /** Print every file in the cargo folder with its content, so the persisted
+   * JSONL / legacy rows can be inspected in the test log. */
+  async function dumpFolder(when: string) {
+    const names = (await fs.readdir(folder)).sort();
+    if (!names.length) {
+      debuglog(`[${when}] folder is empty`);
+      return;
+    }
+    for (const name of names) {
+      const content = await fs.readFile(path.join(folder, name), "utf8");
+      debuglog(`[${when}] ${name} >>>\n${content}`);
+    }
   }
 
   beforeEach(async () => {
@@ -49,6 +66,7 @@ describe("dedupeKey before JSONL persistence", () => {
     cargo.push("0", "string key");
     cargo.push(0, "last");
     cargo.flushSync();
+    await dumpFolder("flushed in-memory batch to disk");
     assert.deepEqual(await rows(), [
       { name: "missing" },
       { id: null, name: "one" },
@@ -63,6 +81,7 @@ describe("dedupeKey before JSONL persistence", () => {
     await cargo.flushToFile();
     cargo.push(1, "next window");
     cargo.flushSync();
+    await dumpFolder("maxRows overflow flushed twice, two windows");
     assert.deepEqual(await rows(), [
       { id: 1, name: String(cargo.maxRows) },
       { id: 1, name: "next window" },
@@ -78,6 +97,7 @@ describe("dedupeKey before JSONL persistence", () => {
     await assert.rejects(failed);
     await fs.mkdir(folder);
     await cargo.flushToFile();
+    await dumpFolder("failed write merged with newer rows, retried");
     assert.deepEqual(await rows(), [
       { id: 2, name: "carry over" },
       { id: 1, name: "newer during write" },
@@ -97,6 +117,7 @@ describe("dedupeKey before JSONL persistence", () => {
     const closing = cargo.close();
     assert.throws(() => cargo.pushRow({ id: 3 }));
     await Promise.all([first, closing]);
+    await dumpFolder("shutdown drained active write and newer rows");
     assert.deepEqual(await rows(), [{ id: 1 }, { id: 2 }]);
   });
 
@@ -110,6 +131,7 @@ describe("dedupeKey before JSONL persistence", () => {
     cargo.push(1);
     cargo.push(1);
     await cargo.flushToFile(true);
+    await dumpFolder("named rows keep duplicates, legacy arrays untouched");
     assert.equal(await readPending(".uncommitted"), "[1]\n[1]\n");
   });
 });

@@ -3,6 +3,9 @@ import { strict as assert } from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import debug from "debug";
+
+const debuglog = debug("chcargo:test:08");
 
 for (const signal of ["SIGINT", "SIGTERM"]) {
   it("drains asynchronous writes on " + signal, function () {
@@ -32,9 +35,21 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
           folder,
           signal,
         ],
-        { timeout: 5000, encoding: "utf8" },
+        {
+          timeout: 5000,
+          encoding: "utf8",
+          // the child inits manually with a fake URL; suppress the profile auto-init
+          env: { ...process.env, CLICKHOUSE_CARGO_PROFILE: "" },
+        },
       );
       assert.equal(child.status, 0, child.stderr);
+      // Print every drained file with its content so the surviving JSONL rows
+      // can be inspected in the test log.
+      for (const name of fs.readdirSync(folder).sort()) {
+        debuglog(
+          `[${signal} drained] ${name} >>>\n${fs.readFileSync(path.join(folder, name), "utf8")}`,
+        );
+      }
       const ids = fs
         .readdirSync(folder)
         .map((f) => JSON.parse(fs.readFileSync(path.join(folder, f), "utf8")).id);

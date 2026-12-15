@@ -36,6 +36,10 @@ const CargoOptions: Partial<ICargoOptions> = {};
 // Global Clickhouse client instance, created by init()
 let ClickhouseClient: ClickHouseClient | null = null;
 
+// The init-time version probe, awaited by close() before the client is torn
+// down so its socket is not destroyed mid-query.
+let badEscapeProbe: Promise<boolean> | undefined;
+
 /** Configuration of `init()`: @clickhouse/client options plus cargo-specific tuning. */
 export interface InitConfig extends Omit<ClickHouseClientConfigOptions, "url">, BufferOptions {
   /** ClickHouse server base URL. Required. */
@@ -135,8 +139,9 @@ function init(config: InitConfig): void {
   // Warm up the server-version probe in the background: the result decides
   // whether INSERTs may carry the bad-escape tolerance setting (v24.4+).
   // detectBadEscapeSupport never rejects and retries on demand, so a down
-  // server at startup is harmless here.
-  void detectBadEscapeSupport(ClickhouseClient);
+  // server at startup is harmless here. close() awaits this before tearing
+  // down the client, so a fast shutdown cannot destroy the in-flight query.
+  badEscapeProbe = detectBadEscapeSupport(ClickhouseClient);
 
   if (config.saveWhenCrash !== false) {
     process.on("uncaughtExceptionMonitor", onCrash);
@@ -183,6 +188,10 @@ async function drain() {
   );
   await running;
   for (const result of results) if (result.status === "rejected") throw result.reason;
+  // Let the init-time version probe settle before the socket pool goes away;
+  // the promise never rejects (see init()).
+  await badEscapeProbe;
+  badEscapeProbe = undefined;
   await ClickhouseClient!.close();
   ClickhouseClient = null;
   process.off("SIGINT", onStop);

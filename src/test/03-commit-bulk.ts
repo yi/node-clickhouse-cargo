@@ -1,21 +1,15 @@
-import { init, close } from "../";
+import { close } from "../";
 import { randomUUID } from "node:crypto";
-import os from "node:os";
 import { createCargo, getClickhouseClient } from "../";
 import debug from "debug";
 import assert from "assert";
 import fs from "fs";
-import path from "path";
 import type { Cargo } from "../cargo";
 
 const debuglog = debug("chcargo:test:03");
 
-const folder = fs.mkdtempSync(path.join(os.tmpdir(), "cargo-unit-"));
-init({
-  url: process.env.CARGO_TEST_URL || "http://127.0.0.1:1",
-  pathToCargoFolder: folder,
-  commitInterval: 60000,
-});
+// Relies on the auto-init from CLICKHOUSE_CARGO_PROFILE.
+let folder: string;
 const TABLE_NAME = "default.cargo_" + randomUUID().replace(/-/g, "");
 
 let STATEMENT_CREATE_TABLE = `CREATE TABLE IF NOT EXISTS ${TABLE_NAME}
@@ -36,13 +30,13 @@ const STATEMENT_SELECT = `SELECT * FROM ${TABLE_NAME} WHERE pos_id='${columnValu
 
 const NUM_OF_LINE = 27891; // NOTE: bulk flushs every 100 lines
 
-(process.env.CARGO_TEST_URL ? describe : describe.skip)("commit bulk", function () {
+(process.env.CLICKHOUSE_CARGO_PROFILE ? describe : describe.skip)("commit bulk", function () {
   let theCargo: Cargo | null = null;
 
   this.timeout(30000);
 
   before(async function () {
-    assert(process.env.CARGO_TEST_URL);
+    assert(process.env.CLICKHOUSE_CARGO_PROFILE);
     // clean up clickhouse table
     const client = getClickhouseClient()!;
     await client.exec({
@@ -52,6 +46,7 @@ const NUM_OF_LINE = 27891; // NOTE: bulk flushs every 100 lines
       query: STATEMENT_CREATE_TABLE,
     });
     theCargo = createCargo(TABLE_NAME);
+    folder = theCargo.pathToCargoFolder;
   });
 
   it("push to cargo", async function () {
@@ -94,5 +89,4 @@ after(async () => {
 
 after(async () => {
   await close();
-  fs.rmSync(folder, { recursive: true, force: true });
 });

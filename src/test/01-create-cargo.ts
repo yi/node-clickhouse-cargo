@@ -1,26 +1,19 @@
-import { init, close } from "../";
-import os from "node:os";
-import fs from "node:fs";
-import path from "node:path";
+import { close } from "../";
 import { createCargo, isInited } from "../";
 import assert from "assert";
 import { supportsBadEscapeSetting } from "../cargo";
 import type { Cargo } from "../cargo";
 
-const folder = fs.mkdtempSync(path.join(os.tmpdir(), "cargo-unit-"));
-init({
-  url: process.env.CARGO_TEST_URL || "http://127.0.0.1:1",
-  pathToCargoFolder: folder,
-  commitInterval: 60000,
-});
+// Relies on the auto-init from CLICKHOUSE_CARGO_PROFILE; the cargo folder is
+// the one resolved by init() against this process's cwd.
 const QUERY = "test.cargo0";
 const QUERY1 = "test.cargo1";
 
 describe("init clickhouse_cargo", () => {
   let cargo0: Cargo | null = null;
 
-  it("initializes the client", (done) => {
-    assert(isInited(), "should initializes the client");
+  it("auto init when env set", (done) => {
+    assert(isInited(), "should auto init when env set");
     done();
   });
 
@@ -80,5 +73,4 @@ describe("supportsBadEscapeSetting", () => {
 
 after(async () => {
   await close();
-  fs.rmSync(folder, { recursive: true, force: true });
 });
